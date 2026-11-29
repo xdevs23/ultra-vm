@@ -73,7 +73,7 @@ fn serve_clipboard(session: Arc<Session>, socket: PathBuf) {
 fn session_from_env() -> Option<Session> {
     let path = |name: &str| std::env::var_os(name).map(PathBuf::from);
     Some(Session::new(
-        path("ISOLATED_VM_SESSION_SOCKET")?,
+        path(session::SOCKET_VARIABLE)?,
         path("ISOLATED_VM_SESSION_START")?,
         path("ISOLATED_VM_SESSION_TOKEN")?,
     ))

@@ -489,7 +489,7 @@ in
       programs = lib.mkOption {
         type = lib.types.listOf lib.types.path;
         default = [ "${pkgs.bashInteractive}/bin/bash" ];
-        description = "Executables of the session that the memory rescue never stops, unless one of them runs under another.";
+        description = "Executables of the session that the memory rescue never stops while they run under the session's dtach, unless one of them runs under another.";
       };
     };
   };

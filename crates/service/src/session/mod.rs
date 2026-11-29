@@ -10,6 +10,8 @@ use std::time::Duration;
 
 pub const PORT: u32 = 1025;
 
+pub const SOCKET_VARIABLE: &str = "ISOLATED_VM_SESSION_SOCKET";
+
 pub const VERSION: u32 = 1;
 
 pub const CLIPBOARD_LIMIT: usize = 64 << 20;
