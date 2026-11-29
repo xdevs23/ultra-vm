@@ -281,11 +281,11 @@ fn stop_vm(reg: &RegistryEntry) -> Result<(), String> {
 }
 
 fn login_dir(tool: &str) -> Result<PathBuf, String> {
-    let output = Command::new("isolated-agent-config")
+    let output = Command::new("isolated-vm-config")
         .args(["--label", "isolated-vm-manager", "--login-dir", tool])
         .stderr(std::process::Stdio::inherit())
         .output()
-        .map_err(|e| format!("could not run isolated-agent-config: {e}"))?;
+        .map_err(|e| format!("could not run isolated-vm-config: {e}"))?;
     let dir = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || dir.is_empty() {
         return Err(format!("no login directory for {tool}"));

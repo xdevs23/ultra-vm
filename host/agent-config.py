@@ -9,9 +9,6 @@ import sys
 import tempfile
 from dataclasses import dataclass
 
-CONFIG_IN_GIT_DIR = "isolated-agent-config"
-CONFIG_IN_LAUNCH_DIR = ".isolated-agent-config"
-CONFIG_IN_AGENT_HOME = "isolated-agent-config"
 AUXILIARY_CONFIG = "auxiliary-config"
 LEGACY_IN_GIT_DIR = "isolated-identity"
 LEGACY_IN_LAUNCH_DIR = ".isolated-identity"
@@ -22,6 +19,33 @@ UNREADABLE = "unreadable"
 MALFORMED = "malformed"
 INCOMPLETE = "incomplete"
 USABLE = "usable"
+
+
+SIGNING_KEY = re.compile(r"(0x)?[0-9A-Fa-f]{8,40}")
+
+
+@dataclass(frozen=True)
+class ConfigName:
+    name: str
+
+    @property
+    def file(self):
+        return f"{self.name}-config"
+
+    @property
+    def hidden_file(self):
+        return f".{self.name}-config"
+
+
+@dataclass(frozen=True)
+class ResolvedConfig:
+    git_name: str
+    git_email: str
+    identity_source: str
+    mounts: list
+    port_mappings: list
+    add_hosts: list
+    signing_key: str
 
 
 @dataclass(frozen=True)
@@ -68,6 +92,8 @@ def read_identity(document):
     section = document["git"]
     if not isinstance(section, dict):
         return (MALFORMED, "", "", 'the "git" key is not a JSON object')
+    if "name" not in section and "email" not in section:
+        return (ABSENT, "", "", "")
 
     name = section.get("name", "")
     email = section.get("email", "")
@@ -79,6 +105,16 @@ def read_identity(document):
     if not name or not email:
         return (INCOMPLETE, "", "", 'no usable "git.name" and "git.email"')
     return (USABLE, name, email, "")
+
+
+def read_signing_key(document):
+    section = document.get("git", {})
+    if not isinstance(section, dict) or "signingKey" not in section:
+        return (ABSENT, "", "")
+    key = section["signingKey"]
+    if not isinstance(key, str) or not SIGNING_KEY.fullmatch(key.strip()):
+        return (MALFORMED, "", '"git.signingKey" must be a key id or fingerprint in hex')
+    return (USABLE, key.strip(), "")
 
 
 def read_mounts(document, console, where):
@@ -250,7 +286,7 @@ def config_text(name, email):
     return json.dumps({"git": {"name": name, "email": email}}, indent=2) + "\n"
 
 
-def rename_in_gitignore(directory, console):
+def rename_in_gitignore(directory, old_entry, new_entry, console):
     path = os.path.join(directory, GITIGNORE)
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -266,10 +302,10 @@ def rename_in_gitignore(directory, console):
             prefix, entry = "!", entry[1:]
         if entry.startswith("/"):
             prefix, entry = prefix + "/", entry[1:]
-        if entry != LEGACY_IN_LAUNCH_DIR:
+        if entry != old_entry:
             continue
         ending = line[len(line.rstrip("\r\n")) :]
-        lines[index] = prefix + CONFIG_IN_LAUNCH_DIR + ending
+        lines[index] = prefix + new_entry + ending
         changed = True
     if not changed:
         return
@@ -280,10 +316,10 @@ def rename_in_gitignore(directory, console):
     except OSError as error:
         console.say(f"cannot update {path}: {error}. Update the entry by hand.")
         return
-    console.say(f"{path} now ignores {CONFIG_IN_LAUNCH_DIR} instead of {LEGACY_IN_LAUNCH_DIR}.")
+    console.say(f"{path} now ignores {new_entry} instead of {old_entry}.")
 
 
-def migrate(legacy_path, config_path, console, gitignore_dir=None):
+def migrate(legacy_path, config_path, console, on_migrated=lambda: None):
     if not os.path.exists(legacy_path):
         return
     if os.path.exists(config_path):
@@ -329,8 +365,53 @@ def migrate(legacy_path, config_path, console, gitignore_dir=None):
         return
 
     console.say(f"migrated {legacy_path} to {config_path} and removed the old file.")
-    if gitignore_dir is not None:
-        rename_in_gitignore(gitignore_dir, console)
+    on_migrated()
+
+
+def move_config(old_path, new_path, console):
+    if not os.path.lexists(old_path):
+        return False
+    if os.path.lexists(new_path):
+        console.say(
+            f"{old_path} and {new_path} both exist; {new_path} is the one "
+            "in effect and the older one was left alone."
+        )
+        return False
+    try:
+        os.rename(old_path, new_path)
+    except OSError as error:
+        console.say(f"cannot move {old_path} to {new_path}: {error}. Move it by hand.")
+        return False
+    console.say(f"moved {old_path} to {new_path}.")
+    return True
+
+
+def migrate_agent_home(config, legacy_names, console):
+    root = config_root()
+    if not root:
+        return
+    home = os.path.join(root, config.name)
+    for legacy in legacy_names:
+        move_config(os.path.join(root, legacy.name), home, console)
+        move_config(os.path.join(home, legacy.file), os.path.join(home, config.file), console)
+
+
+def migrate_project(config, legacy_names, console):
+    launch_dir = os.getcwd()
+    repository = git_dir()
+    for legacy in legacy_names:
+        if repository is not None:
+            move_config(
+                os.path.join(repository, legacy.file),
+                os.path.join(repository, config.file),
+                console,
+            )
+        if move_config(
+            os.path.join(launch_dir, legacy.hidden_file),
+            os.path.join(launch_dir, config.hidden_file),
+            console,
+        ):
+            rename_in_gitignore(launch_dir, legacy.hidden_file, config.hidden_file, console)
 
 
 def git_dir():
@@ -364,55 +445,62 @@ def git_config(key):
     return finished.stdout.decode("utf-8", "replace").strip()
 
 
-def config_paths():
+def config_paths(config):
     paths = []
     repository = git_dir()
     if repository is not None:
-        paths.append(os.path.join(repository, CONFIG_IN_GIT_DIR))
-    paths.append(os.path.join(os.getcwd(), CONFIG_IN_LAUNCH_DIR))
-    home = agent_home()
+        paths.append(os.path.join(repository, config.file))
+    paths.append(os.path.join(os.getcwd(), config.hidden_file))
+    home = agent_home(config)
     if home:
-        paths.append(os.path.join(home, CONFIG_IN_AGENT_HOME))
+        paths.append(os.path.join(home, config.file))
     return paths
 
 
-def agent_home():
+def config_root():
     xdg_home = os.environ.get("XDG_CONFIG_HOME", "")
     if not xdg_home:
         home = os.environ.get("HOME", "")
         if home:
             xdg_home = os.path.join(home, ".config")
-    return os.path.abspath(os.path.join(xdg_home, "isolated-agent")) if xdg_home else ""
+    return os.path.abspath(xdg_home) if xdg_home else ""
 
 
-def login_dir(name):
-    home = agent_home()
+def agent_home(config):
+    root = config_root()
+    return os.path.join(root, config.name) if root else ""
+
+
+def login_dir(config, name):
+    home = agent_home(config)
     return os.path.join(home, name) if home else ""
 
 
-def stored_logins():
+def stored_logins(config):
     logins = {}
     for name, login in STORED_LOGINS.items():
-        directory = login_dir(name)
+        directory = login_dir(config, name)
         if directory and os.path.isfile(os.path.join(directory, login.marker)):
             logins[name] = (directory, login.guest_path, "ro")
     return logins
 
 
-def migrate_all(console):
+def migrate_identity(config, console):
     launch_dir = os.getcwd()
     repository = git_dir()
     if repository is not None:
         migrate(
             os.path.join(repository, LEGACY_IN_GIT_DIR),
-            os.path.join(repository, CONFIG_IN_GIT_DIR),
+            os.path.join(repository, config.file),
             console,
         )
     migrate(
         os.path.join(launch_dir, LEGACY_IN_LAUNCH_DIR),
-        os.path.join(launch_dir, CONFIG_IN_LAUNCH_DIR),
+        os.path.join(launch_dir, config.hidden_file),
         console,
-        gitignore_dir=launch_dir,
+        on_migrated=lambda: rename_in_gitignore(
+            launch_dir, LEGACY_IN_LAUNCH_DIR, config.hidden_file, console
+        ),
     )
 
 
@@ -436,6 +524,7 @@ def resolve(console, paths, base_mounts=()):
     found_port_mappings = False
     add_hosts = []
     found_add_hosts = False
+    signing_key = ""
     for path in paths:
         outcome, document, detail = read_document(path)
         if outcome == ABSENT:
@@ -460,6 +549,11 @@ def resolve(console, paths, base_mounts=()):
                 found_add_hosts = True
                 add_hosts = hosts
 
+        if not signing_key:
+            outcome, signing_key, detail = read_signing_key(document)
+            if outcome == MALFORMED:
+                console.say(f"ignoring the signing key in {path}: {detail}.")
+
         if identity:
             continue
         outcome, name, email, detail = read_identity(document)
@@ -472,17 +566,10 @@ def resolve(console, paths, base_mounts=()):
 
     add_mount_layer(base_mounts)
     mounts = [mount for group in reversed(mount_groups) for _, mount in group]
-    if identity:
-        return identity + (mounts, port_mappings, add_hosts)
-    source = f"git config ({unusable})" if unusable else "git config"
-    return (
-        git_config("user.name"),
-        git_config("user.email"),
-        source,
-        mounts,
-        port_mappings,
-        add_hosts,
-    )
+    if not identity:
+        source = f"git config ({unusable})" if unusable else "git config"
+        identity = (git_config("user.name"), git_config("user.email"), source)
+    return ResolvedConfig(*identity, mounts, port_mappings, add_hosts, signing_key)
 
 
 SSH_KEY_TYPE = re.compile(r"[a-z0-9@.-]+")
@@ -534,8 +621,8 @@ def read_auxiliary_ports(entry, name, console, where):
     return ports
 
 
-def print_auxiliary(console, name):
-    home = agent_home()
+def print_auxiliary(config, console, name):
+    home = agent_home(config)
     if not home:
         console.say("neither XDG_CONFIG_HOME nor HOME is set.")
         return 1
@@ -563,6 +650,19 @@ def main(argv):
         help="name of the calling wrapper, used to prefix messages",
     )
     parser.add_argument(
+        "--name",
+        required=True,
+        type=ConfigName,
+        help="name of the config: its directory under the XDG config home and its file names",
+    )
+    parser.add_argument(
+        "--legacy-name",
+        action="append",
+        default=[],
+        type=ConfigName,
+        help="earlier name of the config, moved to the current name; may be repeated",
+    )
+    parser.add_argument(
         "--login-dir",
         choices=sorted(STORED_LOGINS),
         help="print the directory a tool's stored login belongs in, and nothing else",
@@ -574,12 +674,19 @@ def main(argv):
     )
     arguments = parser.parse_args(argv)
     console = Console(arguments.label)
+    config = arguments.name
+
+    try:
+        migrate_agent_home(config, arguments.legacy_name, console)
+    except Exception as error:
+        console.say(f"could not move the agent config to its current name: {error}")
+        return 1
 
     if arguments.auxiliary:
-        return print_auxiliary(console, arguments.auxiliary)
+        return print_auxiliary(config, console, arguments.auxiliary)
 
     if arguments.login_dir:
-        directory = login_dir(arguments.login_dir)
+        directory = login_dir(config, arguments.login_dir)
         if not directory:
             console.say("neither XDG_CONFIG_HOME nor HOME is set.")
             return 1
@@ -587,27 +694,28 @@ def main(argv):
         return 0
 
     try:
-        migrate_all(console)
-        paths = config_paths()
-        logins = stored_logins()
-        name, email, source, mounts, port_mappings, add_hosts = resolve(
-            console, paths, logins.values()
-        )
+        migrate_project(config, arguments.legacy_name, console)
+        migrate_identity(config, console)
+        paths = config_paths(config)
+        logins = stored_logins(config)
+        resolved = resolve(console, paths, logins.values())
     except Exception as error:
         console.say(f"could not read the agent config: {error}")
         return 1
 
-    print(f"identity-name {name}")
-    print(f"identity-email {email}")
-    print(f"identity-source {source}")
-    for mount_source, mount_path, mode in mounts:
+    print(f"identity-name {resolved.git_name}")
+    print(f"identity-email {resolved.git_email}")
+    print(f"identity-source {resolved.identity_source}")
+    if resolved.signing_key:
+        print(f"signing-key {resolved.signing_key}")
+    for mount_source, mount_path, mode in resolved.mounts:
         print(f"mount {mount_source}|{mount_path}|{mode}")
-    for mapping in port_mappings:
+    for mapping in resolved.port_mappings:
         print(f"port-mapping {mapping}")
-    for host in add_hosts:
+    for host in resolved.add_hosts:
         print(f"add-host {host}")
     for tool, mount in logins.items():
-        if mount in mounts:
+        if mount in resolved.mounts:
             print(f"login {tool}")
     for path in paths:
         print(f"config-path {path}")

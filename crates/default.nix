@@ -11,6 +11,7 @@ let
       crates,
       meta ? { },
       postFixup ? "",
+      env ? { },
     }:
     pkgs.rustPlatform.buildRustPackage {
       pname = name;
@@ -20,7 +21,7 @@ let
       cargoLock.lockFile = ./. + "/${builtins.head crates}/Cargo.lock";
       doCheck = false;
       nativeBuildInputs = lib.optional (postFixup != "") pkgs.makeWrapper;
-      inherit meta postFixup;
+      inherit meta postFixup env;
     };
 in
 {
@@ -61,20 +62,23 @@ in
     '';
   };
 
-  attach = crate {
-    name = "isolated-vm-attach";
-    crates = [
-      "attach"
-      "service"
-      "channel"
-      "hostdo"
-      "dialog"
-      "auxiliary"
-      "log"
-      "registry"
-    ];
-    meta.mainProgram = "isolated-vm-attach";
-  };
+  attach =
+    configName:
+    crate {
+      name = "isolated-vm-attach";
+      crates = [
+        "attach"
+        "service"
+        "channel"
+        "hostdo"
+        "dialog"
+        "auxiliary"
+        "log"
+        "registry"
+      ];
+      meta.mainProgram = "isolated-vm-attach";
+      env.ISOLATED_VM_CONFIG_NAME = configName;
+    };
 
   manager = crate {
     name = "isolated-vm-manager";

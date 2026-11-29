@@ -117,7 +117,7 @@ for _arg in "$@"; do
   printf '%s\n' "$_arg" >> "$DATA_DIR/session-args"
 done
 
-git_name="" git_email="" _id_src=""
+git_name="" git_email="" _id_src="" signing_key=""
 CONFIG_MOUNTS=()
 CONFIG_PATHS=()
 CONFIG_PORT_MAPPINGS=()
@@ -135,7 +135,7 @@ if [ "$ROLE" = auxiliary ]; then
       file-port) _config_file_port="$_value" ;;
       config-path) CONFIG_PATHS+=("$_value") ;;
     esac
-  done < <(python3 @agentConfig@ --label "$PROG" --auxiliary "$AUX_NAME" || true)
+  done < <(@configTool@ --label "$PROG" --auxiliary "$AUX_NAME" || true)
   AUX_PORT="${AUX_PORT:-${_config_port:-$(python3 @auxPort@ "$AUX_NAME")}}"
   AUX_FILE_PORT="${AUX_FILE_PORT:-${_config_file_port:-$((AUX_PORT + 1))}}"
   if [ "$AUX_PORT" = "$AUX_FILE_PORT" ]; then
@@ -155,13 +155,14 @@ if [ "$ROLE" = project ]; then
       identity-name) git_name="$_value" ;;
       identity-email) git_email="$_value" ;;
       identity-source) _id_src="$_value" ;;
+      signing-key) signing_key="$_value" ;;
       mount) CONFIG_MOUNTS+=("$_value") ;;
       port-mapping) CONFIG_PORT_MAPPINGS+=("$_value") ;;
       add-host) CONFIG_ADD_HOSTS+=("$_value") ;;
       login) CONFIG_LOGINS+=("$_value") ;;
       config-path) CONFIG_PATHS+=("$_value") ;;
     esac
-  done < <(python3 @agentConfig@ --label "$PROG" || true)
+  done < <(@configTool@ --label "$PROG" || true)
   if [ -n "$git_name" ] && [ -n "$git_email" ]; then
     echo "[$PROG] guest git identity: $git_name <$git_email> (source: $_id_src)" >&2
     emit_env GIT_AUTHOR_NAME "$git_name"
@@ -230,12 +231,11 @@ for _pv in "${!ISOLATED_VM_PASSTHROUGH_@}"; do
   emit_env "$_name" "${!_pv}"
 done
 
-if [ "$ROLE" = project ] && [ -n "${ISOLATED_VM_GPG_SIGNINGKEY-}" ]; then
-  key_id="$ISOLATED_VM_GPG_SIGNINGKEY"
+if [ -n "$signing_key" ]; then
   gpg_tmp="$DATA_DIR/gpg-key.asc"
-  if ! gpg --batch --quiet --export-secret-subkeys "${key_id}!" \
+  if ! gpg --batch --quiet --export-secret-subkeys "${signing_key}!" \
          > "$gpg_tmp" 2>/dev/null || [ ! -s "$gpg_tmp" ]; then
-    echo "$PROG: ERROR: could not export signing subkey '$key_id' from the host keyring (no such key, or no secret subkey?). Aborting." >&2
+    echo "$PROG: ERROR: could not export signing subkey '$signing_key' from the host keyring (no such key, or no secret subkey?). Aborting." >&2
     exit 1
   fi
   chmod 600 "$gpg_tmp"
@@ -249,7 +249,7 @@ if [ "$ROLE" = project ] && [ -n "${ISOLATED_VM_GPG_SIGNINGKEY-}" ]; then
     echo "$PROG: ERROR: refusing to proceed — the exported blob contains REAL primary secret key material. Your main key would enter the VM. Aborting." >&2
     exit 1
   fi
-  emit_env ISOLATED_VM_GPG_SIGNINGKEY "$key_id"
+  emit_env ISOLATED_VM_GPG_SIGNINGKEY "$signing_key"
 fi
 
 SHARES=()

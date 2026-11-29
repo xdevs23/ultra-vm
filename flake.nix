@@ -41,7 +41,7 @@
       lib = nixpkgs.lib;
       systems = [ "x86_64-linux" ];
 
-      stackFor =
+      outputsFor =
         system:
         let
           pkgs = import nixpkgs { inherit system; };
@@ -129,31 +129,6 @@
             };
           };
 
-          agentConfig = pkgs.writeShellScriptBin "isolated-agent-config" ''
-            exec ${pkgs.python3}/bin/python3 ${./host/agent-config.py} "$@"
-          '';
-
-          manager = pkgs.symlinkJoin {
-            name = "isolated-vm-manager";
-            paths = [ crates.manager ];
-            nativeBuildInputs = [ pkgs.makeWrapper ];
-            postBuild = ''
-              wrapProgram $out/bin/isolated-vm-manager \
-                --prefix PATH : ${
-                  lib.makeBinPath [
-                    pkgs.virtiofsd
-                    fileServer
-                    agentConfig
-                    pkgs.gh
-                    pkgs.git
-                    pkgs.openssh
-                    pkgs.socat
-                  ]
-                }
-            '';
-            meta.mainProgram = "isolated-vm-manager";
-          };
-
           guest =
             {
               guestModules,
@@ -171,96 +146,150 @@
               ++ guestModules;
             }).config.microvm.declaredRunner;
 
-          launcher =
+          toolset =
             {
-              name,
-              role,
-              runner,
-              launchExtension,
-            }:
-            substituted {
-              inherit name;
-              script = ./host/launcher.sh;
-              runtimeInputs = [
-                pkgs.nix
-                pkgs.git
-                pkgs.gnupg
-                pkgs.gawk
-                pkgs.gnused
-                pkgs.gnugrep
-                pkgs.coreutils
-                pkgs.openssh
-                pkgs.python3
-                pkgs.socat
-                pkgs.util-linux
-                pkgs.e2fsprogs
-                pkgs.ncurses
-                pkgs.iproute2
-              ];
-              substitutions = {
-                "@role@" = role;
-                "@name@" = name;
-                "@launchExtension@" = launchExtension;
-                "@runner@" = "${runner}";
-                "@attach@" = lib.getExe crates.attach;
-                "@supervise@" = lib.getExe supervise;
-                "@cidProbe@" = "${./host/vsock-cid.py}";
-                "@socat@" = lib.getExe pkgs.socat;
-                "@agentConfig@" = "${./host/agent-config.py}";
-                "@fileServer@" = fileServerTool;
-                "@auxPort@" = "${./host/auxiliary-port.py}";
-                "@gpuDeviceConfig@" = "${ftlproxyPackages.lib.transportDeviceConfig gpuSocket}";
-                "@relayLauncher@" = relayLauncher;
-              };
-            };
-
-          stack =
-            {
-              name,
-              guestModules ? [ ],
-              specialArgs ? { },
-              launchExtension ? null,
+              configName,
+              legacyConfigNames ? [ ],
             }:
             let
-              runner = guest { inherit guestModules specialArgs; };
+              configTool = pkgs.writeShellScriptBin "isolated-vm-config" ''
+                exec ${pkgs.python3}/bin/python3 ${./host/agent-config.py} \
+                  ${
+                    lib.escapeShellArgs (
+                      [
+                        "--name"
+                        configName
+                      ]
+                      ++ lib.concatMap (name: [
+                        "--legacy-name"
+                        name
+                      ]) legacyConfigNames
+                    )
+                  } "$@"
+              '';
+
+              attach = crates.attach configName;
+
+              manager = pkgs.symlinkJoin {
+                name = "isolated-vm-manager";
+                paths = [ crates.manager ];
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+                postBuild = ''
+                  wrapProgram $out/bin/isolated-vm-manager \
+                    --prefix PATH : ${
+                      lib.makeBinPath [
+                        pkgs.virtiofsd
+                        fileServer
+                        configTool
+                        pkgs.gh
+                        pkgs.git
+                        pkgs.openssh
+                        pkgs.socat
+                      ]
+                    }
+                '';
+                meta.mainProgram = "isolated-vm-manager";
+              };
+
+              launcher =
+                {
+                  name,
+                  role,
+                  runner,
+                  launchExtension,
+                }:
+                substituted {
+                  inherit name;
+                  script = ./host/launcher.sh;
+                  runtimeInputs = [
+                    pkgs.nix
+                    pkgs.git
+                    pkgs.gnupg
+                    pkgs.gawk
+                    pkgs.gnused
+                    pkgs.gnugrep
+                    pkgs.coreutils
+                    pkgs.openssh
+                    pkgs.python3
+                    pkgs.socat
+                    pkgs.util-linux
+                    pkgs.e2fsprogs
+                    pkgs.ncurses
+                    pkgs.iproute2
+                  ];
+                  substitutions = {
+                    "@role@" = role;
+                    "@name@" = name;
+                    "@launchExtension@" = launchExtension;
+                    "@runner@" = "${runner}";
+                    "@attach@" = lib.getExe attach;
+                    "@supervise@" = lib.getExe supervise;
+                    "@cidProbe@" = "${./host/vsock-cid.py}";
+                    "@socat@" = lib.getExe pkgs.socat;
+                    "@configTool@" = lib.getExe configTool;
+                    "@fileServer@" = fileServerTool;
+                    "@auxPort@" = "${./host/auxiliary-port.py}";
+                    "@gpuDeviceConfig@" = "${ftlproxyPackages.lib.transportDeviceConfig gpuSocket}";
+                    "@relayLauncher@" = relayLauncher;
+                  };
+                };
+
+              stack =
+                {
+                  name,
+                  guestModules ? [ ],
+                  specialArgs ? { },
+                  launchExtension ? null,
+                }:
+                let
+                  runner = guest { inherit guestModules specialArgs; };
+                in
+                {
+                  guest = runner;
+                  launcher = launcher {
+                    inherit name runner;
+                    role = "project";
+                    launchExtension = lib.optionalString (launchExtension != null) (lib.getExe launchExtension);
+                  };
+                };
+
+              plain = stack { name = "isolated-vm"; };
             in
             {
-              guest = runner;
-              launcher = launcher {
-                inherit name runner;
-                role = "project";
-                launchExtension = lib.optionalString (launchExtension != null) (lib.getExe launchExtension);
+              inherit stack;
+              packages = {
+                isolated-vm = plain.launcher;
+                isolated-vm-guest = plain.guest;
+                isolated-vm-lend = launcher {
+                  name = "isolated-vm-lend";
+                  role = "auxiliary";
+                  runner = plain.guest;
+                  launchExtension = "";
+                };
+                isolated-vm-attach = attach;
+                isolated-vm-config = configTool;
+                isolated-vm-manager = manager;
+                isolated-vm-file-server = fileServer;
+                isolated-vm-auxiliary = crates.auxiliary;
+                voidport = voidportPackage;
               };
             };
 
-          plain = stack { name = "isolated-vm"; };
+          own = toolset { configName = "isolated-vm"; };
         in
         {
-          inherit stack;
-          packages = {
-            default = plain.launcher;
-            isolated-vm = plain.launcher;
-            isolated-vm-guest = plain.guest;
-            isolated-vm-lend = launcher {
-              name = "isolated-vm-lend";
-              role = "auxiliary";
-              runner = plain.guest;
-              launchExtension = "";
-            };
-            isolated-vm-attach = crates.attach;
-            isolated-vm-manager = manager;
-            isolated-vm-file-server = fileServer;
-            isolated-vm-auxiliary = crates.auxiliary;
-            voidport = voidportPackage;
+          inherit toolset;
+          packages = own.packages // {
+            default = own.packages.isolated-vm;
           };
         };
 
-      stacks = lib.genAttrs systems stackFor;
+      perSystem = lib.genAttrs systems outputsFor;
     in
     foundrix.nixosModules.pluggedInTo flakeArgs {
-      lib = lib.mapAttrs (_: built: { inherit (built) stack; }) stacks;
+      lib = lib.mapAttrs (_: built: { inherit (built) toolset; }) perSystem;
 
-      packages = lib.mapAttrs (_: built: built.packages) stacks;
+      packages = lib.mapAttrs (_: built: built.packages) perSystem;
 
       nixosModules.guest = ./guest/module.nix;
 

@@ -108,7 +108,7 @@ mod tests {
         vec![
             rule("/home/u/p", ShareMode::Rw, None, Some("/home/u/p")),
             rule(
-                "/home/u/p/.isolated-agent-config",
+                "/home/u/p/.isolated-vm-config",
                 ShareMode::Hidden,
                 None,
                 None,
@@ -144,7 +144,7 @@ mod tests {
                 ("/home/u/p", ShareMode::Rw),
                 ("/home/u/p", ShareMode::Hidden),
                 ("/home/u/p/vendor", ShareMode::Ro),
-                ("/home/u/p/.isolated-agent-config", ShareMode::Hidden),
+                ("/home/u/p/.isolated-vm-config", ShareMode::Hidden),
             ]
         );
         assert_eq!(rules[0].target.as_deref(), Some("/home/u/p"));

@@ -30,7 +30,7 @@ impl Config {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-        Some(base.join("isolated-agent").join("auxiliary-config"))
+        Some(base.join(env!("ISOLATED_VM_CONFIG_NAME")).join("auxiliary-config"))
     }
 
     pub fn open() -> Result<Self, String> {
@@ -213,7 +213,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("attach-aux-config-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
-        path.join("isolated-agent/auxiliary-config")
+        path.join("config/auxiliary-config")
     }
 
     #[test]

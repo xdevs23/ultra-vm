@@ -10,7 +10,8 @@ from unittest import mock
 
 
 SCRIPT = Path(__file__).parents[1] / "host" / "agent-config.py"
-SPEC = importlib.util.spec_from_file_location("isolated_agent_config", SCRIPT)
+SPEC = importlib.util.spec_from_file_location("agent_config", SCRIPT)
+NAME = "test-vm"
 CONFIG = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CONFIG)
 
@@ -35,10 +36,10 @@ class IsolatedAgentConfigTests(unittest.TestCase):
             ),
             mock.patch.object(CONFIG, "git_config", return_value=""),
         ):
-            return CONFIG.resolve(Console(), list(documents), base)[3]
+            return CONFIG.resolve(Console(), list(documents), base).mounts
 
     def test_base_mounts_come_first_and_lose_their_destination(self):
-        login = ("/xdg/isolated-agent/gh", "/root/.config/gh", "ro")
+        login = (f"/xdg/{NAME}/gh", "/root/.config/gh", "ro")
         self.assertEqual(
             self.resolve_mounts([{"source": "/srv", "mode": "rw"}], base=[login]),
             [login, ("/srv", "", "rw")],
@@ -53,7 +54,7 @@ class IsolatedAgentConfigTests(unittest.TestCase):
 
     def run_tool(self, *arguments, cwd, xdg):
         return subprocess.run(
-            [sys.executable, str(SCRIPT), "--label", "test", *arguments],
+            [sys.executable, str(SCRIPT), "--label", "test", "--name", NAME, *arguments],
             cwd=cwd,
             env={"PATH": os.environ["PATH"], "XDG_CONFIG_HOME": xdg},
             capture_output=True,
@@ -65,7 +66,7 @@ class IsolatedAgentConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             project, xdg = Path(root, "project"), Path(root, "xdg")
             project.mkdir()
-            login = xdg / "isolated-agent" / "gh"
+            login = xdg / NAME / "gh"
 
             self.assertEqual(
                 self.run_tool("--login-dir", "gh", cwd=project, xdg=str(xdg)),
@@ -85,10 +86,10 @@ class IsolatedAgentConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             project, xdg = Path(root, "project"), Path(root, "xdg")
             project.mkdir()
-            home = xdg / "isolated-agent"
+            home = xdg / NAME
             (home / "gh").mkdir(parents=True)
             (home / "gh" / "hosts.yml").write_text("github.com: {}\n")
-            (home / "isolated-agent-config").write_text(
+            (home / f"{NAME}-config").write_text(
                 '{"voidport": {"mounts": [{"source": "/agent", "mode": "rw"}]}}'
             )
             config = home / "auxiliary-config"
@@ -115,7 +116,7 @@ class IsolatedAgentConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             project, xdg = Path(root, "project"), Path(root, "xdg")
             project.mkdir()
-            home = xdg / "isolated-agent"
+            home = xdg / NAME
             home.mkdir(parents=True)
             config = home / "auxiliary-config"
             config.write_text(
@@ -130,7 +131,7 @@ class IsolatedAgentConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             project, xdg = Path(root, "project"), Path(root, "xdg")
             project.mkdir()
-            home = xdg / "isolated-agent"
+            home = xdg / NAME
             home.mkdir(parents=True)
             config = home / "auxiliary-config"
             config.write_text(
@@ -206,11 +207,11 @@ class IsolatedAgentConfigTests(unittest.TestCase):
             mock.patch.object(CONFIG.os, "getcwd", return_value="/repo"),
         ):
             self.assertEqual(
-                CONFIG.config_paths(),
+                CONFIG.config_paths(CONFIG.ConfigName(NAME)),
                 [
-                    "/repo/.git/isolated-agent-config",
-                    "/repo/.isolated-agent-config",
-                    "/xdg/isolated-agent/isolated-agent-config",
+                    f"/repo/.git/{NAME}-config",
+                    f"/repo/.{NAME}-config",
+                    f"/xdg/{NAME}/{NAME}-config",
                 ],
             )
 
@@ -221,10 +222,10 @@ class IsolatedAgentConfigTests(unittest.TestCase):
             mock.patch.object(CONFIG.os, "getcwd", return_value="/project"),
         ):
             self.assertEqual(
-                CONFIG.config_paths(),
+                CONFIG.config_paths(CONFIG.ConfigName(NAME)),
                 [
-                    "/project/.isolated-agent-config",
-                    "/home/person/.config/isolated-agent/isolated-agent-config",
+                    f"/project/.{NAME}-config",
+                    f"/home/person/.config/{NAME}/{NAME}-config",
                 ],
             )
 
@@ -267,13 +268,14 @@ class IsolatedAgentConfigTests(unittest.TestCase):
 
         self.assertEqual(
             result,
-            (
-                "Wide",
-                "wide@example.invalid",
-                "/user",
-                [("/srv/data", "", "ro")],
-                ["8934:127.0.0.40:443"],
-                ["project.example:127.0.0.41"],
+            CONFIG.ResolvedConfig(
+                git_name="Wide",
+                git_email="wide@example.invalid",
+                identity_source="/user",
+                mounts=[("/srv/data", "", "ro")],
+                port_mappings=["8934:127.0.0.40:443"],
+                add_hosts=["project.example:127.0.0.41"],
+                signing_key="",
             ),
         )
         self.assertEqual(console.messages, [])
@@ -309,7 +311,90 @@ class IsolatedAgentConfigTests(unittest.TestCase):
         ):
             result = CONFIG.resolve(Console(), ["/project", "/user"])
 
-        self.assertEqual(result[4], [])
+        self.assertEqual(result.port_mappings, [])
+
+
+    def resolve_documents(self, documents, console):
+        with (
+            mock.patch.object(
+                CONFIG, "read_document", side_effect=lambda path: documents[path]
+            ),
+            mock.patch.object(CONFIG, "git_config", return_value="Host"),
+        ):
+            return CONFIG.resolve(console, list(documents))
+
+    def test_the_signing_key_of_the_nearest_layer_wins_apart_from_the_identity(self):
+        documents = {
+            "/project": (CONFIG.USABLE, {"git": {"signingKey": "0xAAAA1111BBBB2222"}}, ""),
+            "/user": (
+                CONFIG.USABLE,
+                {"git": {"name": "Wide", "email": "wide@example.invalid",
+                         "signingKey": "CCCC3333DDDD4444"}},
+                "",
+            ),
+        }
+        console = Console()
+        result = self.resolve_documents(documents, console)
+        self.assertEqual(result.signing_key, "0xAAAA1111BBBB2222")
+        self.assertEqual(result.identity_source, "/user")
+        self.assertEqual(console.messages, [])
+
+    def test_a_signing_key_that_is_not_hex_is_ignored_for_the_next_layer(self):
+        documents = {
+            "/project": (CONFIG.USABLE, {"git": {"signingKey": "--armor"}}, ""),
+            "/user": (CONFIG.USABLE, {"git": {"signingKey": "CCCC3333DDDD4444"}}, ""),
+        }
+        console = Console()
+        result = self.resolve_documents(documents, console)
+        self.assertEqual(result.signing_key, "CCCC3333DDDD4444")
+        self.assertEqual(len(console.messages), 1)
+
+    def test_no_signing_key_without_one_in_a_config(self):
+        documents = {"/user": (CONFIG.USABLE, {"git": {"name": "A", "email": "a@b"}}, "")}
+        self.assertEqual(self.resolve_documents(documents, Console()).signing_key, "")
+
+    def test_the_tool_prints_the_signing_key_of_the_launch_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            project, xdg = Path(root, "project"), Path(root, "xdg")
+            project.mkdir()
+            (project / f".{NAME}-config").write_text('{"git": {"signingKey": "ABCDEF0123456789"}}')
+            self.assertIn(
+                "signing-key ABCDEF0123456789", self.run_tool(cwd=project, xdg=str(xdg))
+            )
+
+    def test_a_legacy_name_moves_the_agent_home_and_the_project_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            project, xdg = Path(root, "project"), Path(root, "xdg")
+            legacy_home = xdg / "old-vm"
+            (legacy_home / "gh").mkdir(parents=True)
+            (legacy_home / "gh" / "hosts.yml").write_text("github.com: {}\n")
+            (legacy_home / "old-vm-config").write_text('{"git": {"signingKey": "1111222233334444"}}')
+            (legacy_home / "auxiliary-config").write_text("{}")
+            project.mkdir()
+            (project / ".old-vm-config").write_text('{"git": {"name": "P", "email": "p@q"}}')
+            (project / ".gitignore").write_text("/.old-vm-config\nbuild/\n")
+
+            output = self.run_tool("--legacy-name", "old-vm", cwd=project, xdg=str(xdg))
+
+            home = xdg / NAME
+            self.assertFalse(legacy_home.exists())
+            self.assertEqual(sorted(path.name for path in home.iterdir()),
+                             ["auxiliary-config", "gh", f"{NAME}-config"])
+            self.assertFalse((project / ".old-vm-config").exists())
+            self.assertEqual((project / ".gitignore").read_text(), f"/.{NAME}-config\nbuild/\n")
+            self.assertIn("identity-name P", output)
+            self.assertIn("signing-key 1111222233334444", output)
+            self.assertIn("login gh", output)
+
+    def test_a_legacy_name_leaves_both_alone_when_the_current_name_exists(self):
+        with tempfile.TemporaryDirectory() as root:
+            project, xdg = Path(root, "project"), Path(root, "xdg")
+            project.mkdir()
+            (xdg / "old-vm").mkdir(parents=True)
+            (xdg / NAME).mkdir()
+            self.run_tool("--legacy-name", "old-vm", cwd=project, xdg=str(xdg))
+            self.assertTrue((xdg / "old-vm").is_dir())
+            self.assertTrue((xdg / NAME).is_dir())
 
 
 if __name__ == "__main__":
