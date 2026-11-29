@@ -744,6 +744,7 @@ in
     systemd.services.isolated-vm-setup = {
       description = "isolated-vm guest setup";
       wantedBy = [ "multi-user.target" ];
+      environment.HOME = "/root";
       before = [
         "getty.target"
         "sshd.service"
