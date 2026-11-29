@@ -64,7 +64,10 @@ let
       '';
 
   shell = pkgs.writeShellScript "isolated-vm-shell" ''
-    exec ${pkgs.bashInteractive}/bin/bash -l "$@"
+    if [ "$#" -eq 0 ]; then
+      exec ${pkgs.bashInteractive}/bin/bash -l
+    fi
+    exec ${pkgs.bashInteractive}/bin/bash -lc 'exec "$@"' isolated-vm-shell "$@"
   '';
 
   extraArgsScript = pkgs.writeShellScript "isolated-vm-qemu-args" ''
@@ -462,6 +465,13 @@ in
       description = "TypeScript modules that read and word the host status and the reports the guest service writes.";
     };
 
+    loginCommand = lib.mkOption {
+      type = lib.types.path;
+      default = shell;
+      readOnly = true;
+      description = "Runs its arguments as a command in a login shell, or starts a login shell when it gets none.";
+    };
+
     session = {
       name = lib.mkOption {
         type = lib.types.str;
@@ -471,7 +481,8 @@ in
 
       command = lib.mkOption {
         type = lib.types.path;
-        default = shell;
+        default = cfg.loginCommand;
+        defaultText = lib.literalExpression "config.isolatedVm.loginCommand";
         description = "Program the session runs, with the arguments given to the launcher.";
       };
 
