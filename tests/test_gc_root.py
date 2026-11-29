@@ -28,7 +28,7 @@ class VmGcRootTests(unittest.TestCase):
             "NIX_STATE_DIR": str(self.base / "state"),
             "NIX_LOG_DIR": str(self.base / "log"),
             "NIX_CONF_DIR": str(self.base / "conf"),
-            "NIX_CONFIG": "substituters =\nsandbox = false\n",
+            "NIX_CONFIG": "substituters =\nsandbox = false\nbuild-users-group =\n",
         }
         image = self.base / "guest-image"
         image.write_text("synthetic guest image\n")
