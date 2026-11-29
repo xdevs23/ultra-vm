@@ -1,0 +1,24 @@
+[package]
+name = "isolated-vm-attach"
+version = "0.1.0"
+edition = "2021"
+description = "Attach a terminal to an isolated-vm session"
+license = "MIT"
+
+[dependencies]
+isolated-vm-service = { path = "../service" }
+hostdo = { path = "../hostdo" }
+vm-channel = { path = "../channel" }
+vte = "0.15.0"
+ratatui = "0.30.2"
+vm-dialog = { path = "../dialog" }
+vm-registry = { path = "../registry" }
+vm-auxiliary = { path = "../auxiliary" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+humantime = "2.4.0"
+serde_bytes = "0.11.19"
+nix = { version = "0.31.3", features = ["fs", "inotify", "poll", "process", "signal", "term"] }
+
+[profile.release]
+strip = true

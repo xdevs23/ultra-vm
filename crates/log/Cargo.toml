@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "vm-log"
+version = "0.1.0"
+edition = "2021"
+description = "The log line isolated-vm's long-running programs write, which a log that cannot be written does not stop"
+license = "MIT"

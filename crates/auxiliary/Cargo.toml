@@ -1,0 +1,32 @@
+[package]
+name = "vm-auxiliary"
+version = "0.1.0"
+edition = "2021"
+description = "Build on a second machine: connect to an auxiliary VM and share paths with it"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vm-channel = { path = "../channel" }
+vm-log = { path = "../log" }
+nix = { version = "0.31.3", features = ["fs", "net", "process", "resource", "signal", "socket", "user"] }
+
+[dev-dependencies]
+rmp-serde = "1.3.1"
+
+[[bin]]
+name = "isolated-vm-auxiliary"
+path = "src/bin/isolated-vm-auxiliary.rs"
+
+[[bin]]
+name = "isolated-vm-auxiliary-manager"
+path = "src/bin/isolated-vm-auxiliary-manager.rs"
+
+[[bin]]
+name = "isolated-vm-share-broker"
+path = "src/bin/isolated-vm-share-broker.rs"
+
+[profile.release]
+strip = true

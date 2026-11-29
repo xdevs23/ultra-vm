@@ -1,0 +1,11 @@
+[package]
+name = "vm-channel"
+version = "0.1.0"
+edition = "2021"
+description = "The vsock stream and the MessagePack framing isolated-vm's host and guest programs share"
+license = "MIT"
+
+[dependencies]
+rmp-serde = "1.3.1"
+serde = "1"
+nix = { version = "0.31.3", features = ["fs", "socket"] }

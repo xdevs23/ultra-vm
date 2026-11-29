@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: MIT
+{ pkgs, voidport }:
+let
+  inherit (pkgs) lib;
+
+  source = import ./source.nix { inherit lib; };
+
+  crate =
+    {
+      name,
+      crates,
+      meta ? { },
+      postFixup ? "",
+    }:
+    pkgs.rustPlatform.buildRustPackage {
+      pname = name;
+      version = "0.1.0";
+      src = source crates;
+      sourceRoot = "source/${builtins.head crates}";
+      cargoLock.lockFile = ./. + "/${builtins.head crates}/Cargo.lock";
+      doCheck = false;
+      nativeBuildInputs = lib.optional (postFixup != "") pkgs.makeWrapper;
+      inherit meta postFixup;
+    };
+in
+{
+  hostdo = crate {
+    name = "hostdo";
+    crates = [
+      "hostdo"
+      "channel"
+      "log"
+    ];
+  };
+
+  service = crate {
+    name = "isolated-vm-service";
+    crates = [
+      "service"
+      "channel"
+      "log"
+    ];
+  };
+
+  auxiliary = crate {
+    name = "isolated-vm-auxiliary";
+    crates = [
+      "auxiliary"
+      "channel"
+      "log"
+    ];
+    meta.mainProgram = "isolated-vm-auxiliary";
+    postFixup = ''
+      wrapProgram $out/bin/isolated-vm-auxiliary \
+        --suffix PATH : ${
+          lib.makeBinPath [
+            pkgs.openssh
+            voidport
+          ]
+        }
+    '';
+  };
+
+  attach = crate {
+    name = "isolated-vm-attach";
+    crates = [
+      "attach"
+      "service"
+      "channel"
+      "hostdo"
+      "dialog"
+      "auxiliary"
+      "log"
+      "registry"
+    ];
+    meta.mainProgram = "isolated-vm-attach";
+  };
+
+  manager = crate {
+    name = "isolated-vm-manager";
+    crates = [
+      "manager"
+      "registry"
+    ];
+    meta.mainProgram = "isolated-vm-manager";
+  };
+}

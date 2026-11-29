@@ -1,0 +1,373 @@
+use crate::proto::{
+    Cleanup, Command, CpuReport, Reply, Report, RescueReport, Status, StorageReport,
+};
+use std::io::{self, Read, Write};
+use std::sync::{Mutex, TryLockError};
+use vm_channel::frame::{self, ReadError};
+
+pub trait Guest {
+    fn reclaim_memory(&self) -> Reply;
+    fn deliver_memory_report(&self, report: &Report) -> Reply;
+    fn deliver_cpu_report(&self, report: &CpuReport) -> Reply;
+    fn deliver_rescue_report(&self, report: &RescueReport) -> Reply;
+    fn publish(&self, status: &Status) -> Reply;
+    fn stop_largest_process(&self) -> Reply;
+    fn measure(&self) -> Reply;
+    fn deliver_storage_report(&self, report: &StorageReport) -> Reply;
+    fn clean(&self, cleanup: Cleanup) -> Reply;
+}
+
+pub struct Commands<G> {
+    guest: G,
+    reclaiming: Mutex<()>,
+}
+
+impl<G: Guest> Commands<G> {
+    pub fn new(guest: G) -> Self {
+        Self {
+            guest,
+            reclaiming: Mutex::new(()),
+        }
+    }
+
+    pub fn serve<S: Read + Write>(&self, mut host: S) -> io::Result<()> {
+        loop {
+            let reply = match frame::read_frame::<_, Command>(&mut host) {
+                Ok(Command::ReclaimMemory) => self.reclaim_alone(),
+                Ok(Command::Report(report)) => self.guest.deliver_memory_report(&report),
+                Ok(Command::CpuReport(report)) => self.guest.deliver_cpu_report(&report),
+                Ok(Command::Status(status)) => self.guest.publish(&status),
+                Ok(Command::StopLargestProcess) => self.guest.stop_largest_process(),
+                Ok(Command::RescueReport(report)) => self.guest.deliver_rescue_report(&report),
+                Ok(Command::Measure) => self.guest.measure(),
+                Ok(Command::StorageReport(report)) => self.guest.deliver_storage_report(&report),
+                Ok(Command::Clean(cleanup)) => self.guest.clean(cleanup),
+                Err(ReadError::Closed) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            frame::write_frame(&mut host, &reply)?;
+        }
+    }
+
+    fn reclaim_alone(&self) -> Reply {
+        match self.reclaiming.try_lock() {
+            Ok(_running) => self.guest.reclaim_memory(),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let _running = poisoned.into_inner();
+                self.guest.reclaim_memory()
+            }
+            Err(TryLockError::WouldBlock) => Reply::Failed("a reclaim is already running".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::Memory;
+    use crate::processes::Resident;
+    use crate::proto::{Pressure, ReleaseState, VmShare};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::Arc;
+    use std::thread;
+
+    struct SlowReclaim {
+        started: Mutex<Sender<()>>,
+        finish: Mutex<Receiver<()>>,
+    }
+
+    impl Guest for SlowReclaim {
+        fn reclaim_memory(&self) -> Reply {
+            self.started.lock().unwrap().send(()).unwrap();
+            self.finish.lock().unwrap().recv().unwrap();
+            Reply::Done
+        }
+
+        fn deliver_memory_report(&self, _: &Report) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_cpu_report(&self, _: &CpuReport) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_rescue_report(&self, _: &RescueReport) -> Reply {
+            Reply::Done
+        }
+
+        fn publish(&self, _: &Status) -> Reply {
+            Reply::Release(1)
+        }
+
+        fn stop_largest_process(&self) -> Reply {
+            Reply::NothingToStop
+        }
+
+        fn measure(&self) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_storage_report(&self, _: &StorageReport) -> Reply {
+            Reply::Done
+        }
+
+        fn clean(&self, _: Cleanup) -> Reply {
+            Reply::Done
+        }
+    }
+
+    fn status() -> Command {
+        Command::Status(Box::new(Status {
+            memory: Memory {
+                total: 1,
+                available: 1,
+                free: 1,
+            },
+            cpu: None,
+            cores: None,
+            load: None,
+            pressure: Pressure {
+                cpu: None,
+                memory: None,
+                io: None,
+            },
+            vm: VmShare {
+                resident: 0,
+                memory: 0,
+                ballooned: None,
+                rank: None,
+            },
+            release: ReleaseState::default(),
+            disks: Vec::new(),
+        }))
+    }
+
+    fn connect<G: Guest + Send + Sync + 'static>(commands: &Arc<Commands<G>>) -> UnixStream {
+        let (host, guest) = UnixStream::pair().unwrap();
+        let commands = Arc::clone(commands);
+        thread::spawn(move || commands.serve(guest));
+        host
+    }
+
+    struct Idle;
+
+    impl Guest for Idle {
+        fn reclaim_memory(&self) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_memory_report(&self, _: &Report) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_cpu_report(&self, _: &CpuReport) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_rescue_report(&self, _: &RescueReport) -> Reply {
+            Reply::Done
+        }
+
+        fn publish(&self, _: &Status) -> Reply {
+            Reply::Done
+        }
+
+        fn stop_largest_process(&self) -> Reply {
+            Reply::NothingToStop
+        }
+
+        fn measure(&self) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_storage_report(&self, _: &StorageReport) -> Reply {
+            Reply::Done
+        }
+
+        fn clean(&self, _: Cleanup) -> Reply {
+            Reply::Done
+        }
+    }
+
+    fn served(sent: &[u8]) -> io::Result<()> {
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        host.write_all(sent).unwrap();
+        host.shutdown(std::net::Shutdown::Write).unwrap();
+        Commands::new(Idle).serve(guest)
+    }
+
+    #[test]
+    fn a_host_that_hangs_up_between_commands_ends_the_connection_cleanly() {
+        let mut one_command = Vec::new();
+        frame::write_frame(&mut one_command, &Command::ReclaimMemory).unwrap();
+        assert!(served(&one_command).is_ok());
+    }
+
+    #[test]
+    fn bytes_that_are_no_command_end_the_connection_with_an_error() {
+        let mut no_command = Vec::new();
+        frame::write_frame(&mut no_command, &"neither a command nor a report").unwrap();
+        let ended = served(&no_command).unwrap_err();
+        assert_eq!(ended.kind(), io::ErrorKind::InvalidData);
+    }
+
+    fn ask(host: &mut UnixStream, command: &Command) -> Reply {
+        frame::write_frame(host, command).unwrap();
+        frame::read_frame(host).unwrap()
+    }
+
+    struct StopsOne;
+
+    impl Guest for StopsOne {
+        fn reclaim_memory(&self) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_memory_report(&self, _: &Report) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_cpu_report(&self, _: &CpuReport) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_rescue_report(&self, _: &RescueReport) -> Reply {
+            Reply::Done
+        }
+
+        fn publish(&self, _: &Status) -> Reply {
+            Reply::Done
+        }
+
+        fn stop_largest_process(&self) -> Reply {
+            Reply::Stopped(Resident {
+                pid: 42,
+                binary: Some("/nix/store/cc/bin/cc".into()),
+                name: Some("cc".into()),
+                resident: 3 << 30,
+            })
+        }
+
+        fn measure(&self) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_storage_report(&self, _: &StorageReport) -> Reply {
+            Reply::Done
+        }
+
+        fn clean(&self, _: Cleanup) -> Reply {
+            Reply::Done
+        }
+    }
+
+    #[test]
+    fn the_stopped_process_reaches_the_host() {
+        let mut host = connect(&Arc::new(Commands::new(StopsOne)));
+        let Reply::Stopped(stopped) = ask(&mut host, &Command::StopLargestProcess) else {
+            panic!("the guest did not report a stopped process");
+        };
+        assert_eq!(
+            stopped.to_string(),
+            "/nix/store/cc/bin/cc (pid 42, 3072 MiB resident)"
+        );
+        assert_eq!(
+            stopped.binary.as_deref(),
+            Some("/nix/store/cc/bin/cc".as_ref())
+        );
+    }
+
+    struct TakesRescueReports(Mutex<Sender<RescueReport>>);
+
+    impl Guest for TakesRescueReports {
+        fn reclaim_memory(&self) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_memory_report(&self, _: &Report) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_cpu_report(&self, _: &CpuReport) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_rescue_report(&self, report: &RescueReport) -> Reply {
+            self.0.lock().unwrap().send(report.clone()).unwrap();
+            Reply::Done
+        }
+
+        fn publish(&self, _: &Status) -> Reply {
+            Reply::Done
+        }
+
+        fn stop_largest_process(&self) -> Reply {
+            Reply::NothingToStop
+        }
+
+        fn measure(&self) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_storage_report(&self, _: &StorageReport) -> Reply {
+            Reply::Done
+        }
+
+        fn clean(&self, _: Cleanup) -> Reply {
+            Reply::Done
+        }
+    }
+
+    #[test]
+    fn a_rescue_report_reaches_the_guest_with_every_stopped_process() {
+        let (taken, reports) = mpsc::channel();
+        let mut host = connect(&Arc::new(Commands::new(TakesRescueReports(Mutex::new(
+            taken,
+        )))));
+        let stopped = |pid| Resident {
+            pid,
+            binary: None,
+            name: Some("cc".into()),
+            resident: 1 << 30,
+        };
+        let report = RescueReport {
+            stopped: vec![stopped(42), stopped(43)],
+            returned: 2 << 30,
+            took_secs: 6.5,
+        };
+        assert!(matches!(
+            ask(&mut host, &Command::RescueReport(report)),
+            Reply::Done
+        ));
+        let delivered = reports.recv().unwrap();
+        assert_eq!(delivered.stopped, vec![stopped(42), stopped(43)]);
+        assert_eq!(delivered.returned, 2 << 30);
+    }
+
+    #[test]
+    fn a_status_is_published_while_a_reclaim_runs() {
+        let (started, reclaim_started) = mpsc::channel();
+        let (finish_reclaim, finish) = mpsc::channel();
+        let commands = Arc::new(Commands::new(SlowReclaim {
+            started: Mutex::new(started),
+            finish: Mutex::new(finish),
+        }));
+        let mut reclaims = connect(&commands);
+        let mut statuses = connect(&commands);
+
+        frame::write_frame(&mut reclaims, &Command::ReclaimMemory).unwrap();
+        reclaim_started.recv().unwrap();
+        assert!(matches!(ask(&mut statuses, &status()), Reply::Release(1)));
+        assert!(matches!(
+            ask(&mut statuses, &Command::ReclaimMemory),
+            Reply::Failed(_)
+        ));
+
+        finish_reclaim.send(()).unwrap();
+        assert!(matches!(
+            frame::read_frame(&mut reclaims).unwrap(),
+            Reply::Done
+        ));
+    }
+}

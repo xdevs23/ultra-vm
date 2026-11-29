@@ -1,0 +1,214 @@
+set -euo pipefail
+
+VM_DIR="$1"
+DATA_DIR="$2"
+RUNNER="$3"
+REGISTRY_FILE="$4"
+VM_ID="$5"
+PROJECT="$6"
+VSOCK_CID="$7"
+HOSTDO_PORT="$8"
+NAMESPACE="$9"
+ROLE="${10}"
+SHARE_PORT="${11}"
+SHARE_LISTEN="${12}"
+EXPORT_RECORD=("${@:13:1}")
+
+cd "$VM_DIR"
+
+HOSTDO_PID=""
+SHARE_PID=""
+QEMU_PID=""
+SERVICE_PID=""
+KEEPER_PID=""
+GPU_RELAY_PID=""
+NAMESPACE_JOINED=""
+
+reap() {
+  [ -n "$SERVICE_PID" ] && kill "$SERVICE_PID" 2>/dev/null || true
+  [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
+  [ -n "$HOSTDO_PID" ] && kill "$HOSTDO_PID" 2>/dev/null || true
+  [ -n "$SHARE_PID" ] && kill "$SHARE_PID" 2>/dev/null || true
+  [ -n "$KEEPER_PID" ] && kill "$KEEPER_PID" 2>/dev/null || true
+  [ -n "$GPU_RELAY_PID" ] && kill "$GPU_RELAY_PID" 2>/dev/null || true
+
+  if [ -n "$NAMESPACE_JOINED" ]; then
+    NAMESPACE_JOINED=""
+    @fileServer@ leave "$NAMESPACE" || true
+  fi
+
+  if [ -n "$QEMU_PID" ]; then
+    case "$VM_DIR" in
+      */vms/*)
+        cd /
+        rm -rf "$VM_DIR" 2>/dev/null || true
+        ;;
+      *)
+        echo "supervise: refusing to remove '$VM_DIR' — not a VM directory" >&2
+        ;;
+    esac
+    [ -n "$REGISTRY_FILE" ] && rm -f "$REGISTRY_FILE" 2>/dev/null || true
+  fi
+}
+trap reap EXIT INT TERM
+
+echo "$$" > "$VM_DIR/supervisor.pid"
+
+exit_not_up() {
+  local name=$1 log=$2
+  echo "supervise: the $name did not come up" >&2
+  tail -10 "$log" >&2 2>/dev/null || true
+  exit 1
+}
+
+FILE_SERVER_PORT="$(@fileServer@ join "$VM_DIR" "$NAMESPACE" "$VM_DIR/namespace-rules")" || {
+  echo "supervise: the file server did not come up" >&2
+  @fileServer@ log 10 >&2
+  exit 1
+}
+NAMESPACE_JOINED=1
+printf "ISOLATED_VM_VSOCK_PORT='%s'\n" "$FILE_SERVER_PORT" >> "$DATA_DIR/env"
+
+start_file_server_keeper() {
+  @setpriv@ --pdeathsig=TERM @fileServer@ keep \
+    "$NAMESPACE" "$VM_DIR/namespace-rules" "$FILE_SERVER_PORT" \
+    >/dev/null 2>>"$VM_DIR/file-server.log" &
+  KEEPER_PID=$!
+}
+start_file_server_keeper
+
+start_hostdo_broker() {
+  @setpriv@ --pdeathsig=TERM @hostdoBroker@ \
+    "$VM_DIR" "$VM_ID" "$PROJECT" "$VSOCK_CID" "$HOSTDO_PORT" \
+    >>"$VM_DIR/hostdo.log" 2>&1 &
+  HOSTDO_PID=$!
+}
+
+if [ "$ROLE" = project ]; then
+  start_hostdo_broker
+
+  for _ in $(seq 1 100); do
+    [ -f "$VM_DIR/hostdo/ready" ] && break
+    kill -0 "$HOSTDO_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  [ -f "$VM_DIR/hostdo/ready" ] || exit_not_up "host command broker" "$VM_DIR/hostdo.log"
+fi
+
+start_share_broker() {
+  @setpriv@ --pdeathsig=TERM @shareBroker@ \
+    "$VM_DIR" "$NAMESPACE" "$(@fileServer@ socket)" "$VSOCK_CID" "$SHARE_PORT" "$SHARE_LISTEN" \
+    ${EXPORT_RECORD[@]+"${EXPORT_RECORD[@]}"} \
+    >>"$VM_DIR/share-broker.log" 2>&1 &
+  SHARE_PID=$!
+}
+start_share_broker
+
+start_gpu_relay() {
+  local listening="$VM_DIR/gpu-relay.listening"
+  mkfifo "$listening"
+  @setpriv@ --pdeathsig=TERM @socketBinder@ -B @gpuSocket@ \
+    "$BASH" -c "echo >&3 && exec \"\$@\" 3>&-" gpu-relay \
+    @gpuRelay@ "$(cat "$VM_DIR/gpu-render-node")" \
+    3>"$listening" >>"$VM_DIR/gpu-relay.log" 2>&1 &
+  GPU_RELAY_PID=$!
+  read -r _ <"$listening" || exit_not_up "GPU relay socket" "$VM_DIR/gpu-relay.log"
+  rm "$listening"
+}
+[ -f "$VM_DIR/gpu-render-node" ] && start_gpu_relay
+
+@setpriv@ --pdeathsig=TERM "$RUNNER/bin/microvm-run" </dev/null >"$VM_DIR/serial.log" 2>&1 &
+QEMU_PID=$!
+
+is_qemu() {
+  local comm
+  comm="$(cat "/proc/$1/comm" 2>/dev/null)" || return 1
+  case "${comm#.}" in qemu*) return 0 ;; esac
+  return 1
+}
+
+find_qemu() {
+  local parent=$1 child grandchild
+  is_qemu "$parent" && { echo "$parent"; return 0; }
+  for child in $(pgrep -P "$parent" 2>/dev/null); do
+    is_qemu "$child" && { echo "$child"; return 0; }
+    for grandchild in $(pgrep -P "$child" 2>/dev/null); do
+      is_qemu "$grandchild" && { echo "$grandchild"; return 0; }
+    done
+  done
+  return 1
+}
+
+MEM_MIB="$(awk '/^-m$/{getline; gsub(/M$/,"",$0); v=$0} END{print v}' "$VM_DIR/qemu-args" 2>/dev/null || true)"
+for _ in $(seq 1 60); do
+  QEMU_REAL_PID="$(find_qemu "$QEMU_PID" || true)"
+  [ -n "$QEMU_REAL_PID" ] && break
+  kill -0 "$QEMU_PID" 2>/dev/null || break
+  sleep 0.5
+done
+if [ -z "${QEMU_REAL_PID:-}" ]; then
+  echo "supervise: could not locate the qemu process; no management service" >&2
+elif [ -z "$MEM_MIB" ]; then
+  echo "supervise: no memory ceiling in qemu-args; no management service" >&2
+else
+  echo "$QEMU_REAL_PID" > "$VM_DIR/qemu.pid"
+  start_host_service() {
+    @setpriv@ --pdeathsig=TERM @hostService@ \
+      "$VM_DIR/control.socket" "$QEMU_REAL_PID" "$MEM_MIB" "$VSOCK_CID" "$REGISTRY_FILE" \
+      >>"$VM_DIR/host-service.log" 2>&1 &
+    SERVICE_PID=$!
+  }
+  start_host_service
+fi
+
+start_again() {
+  local name=$1 status=$2 start=$3
+  echo "supervise: the $name exited with status $status; starting it again" >&2
+  sleep 2 &
+  wait $! || exit
+  "$start"
+}
+
+start_again_unless_refused() {
+  local name=$1 status=$2
+  if [ "$status" -eq 2 ]; then
+    echo "supervise: the $name refused to start" >&2
+    return
+  fi
+  start_again "$@"
+}
+
+while :; do
+  STATUS=0
+  wait -n -p ENDED "$QEMU_PID" ${HOSTDO_PID:+"$HOSTDO_PID"} ${SHARE_PID:+"$SHARE_PID"} \
+    ${SERVICE_PID:+"$SERVICE_PID"} ${KEEPER_PID:+"$KEEPER_PID"} \
+    ${GPU_RELAY_PID:+"$GPU_RELAY_PID"} || STATUS=$?
+  case "${ENDED:-}" in
+    "") exit "$STATUS" ;;
+    "$QEMU_PID") exit "$STATUS" ;;
+    "$HOSTDO_PID")
+      HOSTDO_PID=""
+      start_again_unless_refused "host command broker" "$STATUS" start_hostdo_broker
+      ;;
+    "$SHARE_PID")
+      SHARE_PID=""
+      start_again_unless_refused "share broker" "$STATUS" start_share_broker
+      ;;
+    "$SERVICE_PID")
+      SERVICE_PID=""
+      [ "$STATUS" -eq 0 ] \
+        || start_again_unless_refused "management service" "$STATUS" start_host_service
+      ;;
+    "$KEEPER_PID")
+      KEEPER_PID=""
+      start_again "file server keeper" "$STATUS" start_file_server_keeper
+      ;;
+    "$GPU_RELAY_PID")
+      GPU_RELAY_PID=""
+      if [ "$STATUS" -ne 0 ]; then
+        echo "supervise: the GPU relay exited with status $STATUS; the VM gets its GPU back at its next launch" >&2
+        tail -10 "$VM_DIR/gpu-relay.log" >&2 2>/dev/null || true
+      fi
+      ;;
+  esac
+done

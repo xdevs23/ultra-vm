@@ -1,0 +1,220 @@
+{
+  "nodes": {
+    "foundrix": {
+      "inputs": {
+        "home-manager": "home-manager",
+        "nixpkgs": [
+          "nixpkgs-guest"
+        ],
+        "nixpkgs-master": "nixpkgs-master",
+        "nixpkgs-stable": "nixpkgs-stable",
+        "nixpkgs-unstable": "nixpkgs-unstable"
+      },
+      "locked": {
+        "lastModified": 1794790371,
+        "narHash": "sha256-sIO3uNqtGGQ4sWU4VqpYO5CL4nYCTKfXqduZd/6GWG4=",
+        "ref": "refs/heads/main",
+        "rev": "009871c025f3b213a6ae25ad8884d370adb3f339",
+        "revCount": 513,
+        "type": "git",
+        "url": "https://codeberg.org/xdevs23/foundrix.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://codeberg.org/xdevs23/foundrix.git"
+      }
+    },
+    "ftlproxy": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs-guest"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795910952,
+        "narHash": "sha256-aFs6u9YF8K3Viwuuz4X49uyu0It9uNb2R1+FFpZpgh4=",
+        "owner": "xdevs23",
+        "repo": "ftlproxy",
+        "rev": "83c036880998c57cf130c914eed1019d23f50a3d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "xdevs23",
+        "repo": "ftlproxy",
+        "type": "github"
+      }
+    },
+    "home-manager": {
+      "inputs": {
+        "nixpkgs": [
+          "foundrix",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1792605213,
+        "narHash": "sha256-J73EBU30r2hXvHCcBtaigQDAIu/GGPYk1nc6P9THcmg=",
+        "owner": "nix-community",
+        "repo": "home-manager",
+        "rev": "ab97a5d09e0f2aa7339cfd35ec5824fd6653e27c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-community",
+        "ref": "master",
+        "repo": "home-manager",
+        "type": "github"
+      }
+    },
+    "microvm": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs-guest"
+        ],
+        "spectrum": "spectrum"
+      },
+      "locked": {
+        "lastModified": 1795298370,
+        "narHash": "sha256-mruPu1cqOVBxPiRwrh6r1tnX1OAzMggy+rDk6YuqhK8=",
+        "owner": "microvm-nix",
+        "repo": "microvm.nix",
+        "rev": "430a46d03ef15f1b8b715fafa85f21847960b783",
+        "type": "github"
+      },
+      "original": {
+        "owner": "microvm-nix",
+        "repo": "microvm.nix",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1795454681,
+        "narHash": "sha256-CkMTu/X7qu4w+f9juA4jMrlBoYqn/qufK4Uc2dH+fok=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "9af94fcb85ea112ecf4e46506725c9d23d70a703",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "master",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-guest": {
+      "locked": {
+        "lastModified": 1795234589,
+        "narHash": "sha256-f/VVvxf5RsQgWVhUtefoca5ktVg0DA2bnkMOcmSnozo=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "2786a2a72088ecf32aea5b3ec52099e6a7cff78f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-master": {
+      "locked": {
+        "lastModified": 1794085732,
+        "narHash": "sha256-vTJPRpFnrQPgk/t1i7N1TBf0CFKFUxAGDoUDd1JNZDc=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "20b64803c2ed5c8f19756acb7e631f2d8d56678d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "master",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-stable": {
+      "locked": {
+        "lastModified": 1793865203,
+        "narHash": "sha256-/cpdPHaySDIyCgZI6EWngiM6jK3YLUNzv1b7lTzy6Bk=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c56a87d8e41ce69bd2af57eb35dcc117a9dfca33",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-unstable": {
+      "locked": {
+        "lastModified": 1793876309,
+        "narHash": "sha256-Wojg9lIH/hDH91iDVH2/EPw8oDSpxjxhXONbU1yf4Zg=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f9a75f41be3a74eab55d3a7679d34ad6cc0da977",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "foundrix": "foundrix",
+        "ftlproxy": "ftlproxy",
+        "microvm": "microvm",
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-guest": "nixpkgs-guest",
+        "voidport": "voidport"
+      }
+    },
+    "spectrum": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1786032750,
+        "narHash": "sha256-+Ba/kIn5BjvV7PN8bWOo7RoqgTY/Yv2M7qeMf3wS2Ag=",
+        "ref": "refs/heads/main",
+        "rev": "77d2389874bb092b8dbf05ecc5b1030372e80e98",
+        "revCount": 1417,
+        "type": "git",
+        "url": "https://spectrum-os.org/git/spectrum"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://spectrum-os.org/git/spectrum"
+      }
+    },
+    "voidport": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs-guest"
+        ]
+      },
+      "locked": {
+        "lastModified": 1793027387,
+        "narHash": "sha256-sbQWVhTIH9ouz2On09VpMv6hzJNFoGzuhOogtK4+bx0=",
+        "owner": "xdevs23",
+        "repo": "voidport",
+        "rev": "0b62f0bb7bd0cbf48b28777045c1cbe4cab58028",
+        "type": "github"
+      },
+      "original": {
+        "owner": "xdevs23",
+        "ref": "v2.0.0-beta5",
+        "repo": "voidport",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
