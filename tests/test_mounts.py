@@ -58,14 +58,19 @@ class VmMountTests(unittest.TestCase):
         }
         for old, new in replacements.items():
             loop = loop.replace(old, new)
-        (self.directory / "mount-loop.sh").write_text("_n=0\n" + loop)
+        (self.directory / "mount-loop.sh").write_text(
+            'mount_shares() {\nlocal url="$1"\n_n=0\n' + loop + "}\n"
+        )
         launcher = (ROOT / "host/launcher.sh").read_text()
         add_rule = "add_rule() {" + launcher.split("add_rule() {", 1)[1].split("\n", 1)[0] + "\n"
         rules = launcher.split('declare -A _graft_modes=()', 1)[1].split(
             '\nfor _er in "${EXTENSION_RULES[@]}"; do\n', 1
         )[0]
         (self.directory / "rules.sh").write_text(
-            add_rule + 'declare -A _graft_modes=()\n' + rules
+            add_rule
+            + 'share_rules() {\nlocal -a SHARES=("$@")\ndeclare -A _graft_modes=()\n'
+            + rules
+            + "\n}\n"
         )
         file_server = (ROOT / "host/file-server.sh").read_text()
         compose = "compose_namespace() {" + file_server.split("compose_namespace() {", 1)[1].split(

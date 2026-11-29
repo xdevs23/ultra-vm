@@ -13,7 +13,7 @@ mkdir -p "$base/parent" "$base/shared" "$base/files"
 printf 'file contents\n' > "$base/files/settings"
 printf 'initial\n' > "$base/shared/value"
 printf 'other\n' > "$base/shared/other"
-SHARES=(
+shares=(
   "$base/parent|$base/guest-parent|rw|extra|$base/parent"
   "$base/shared|$base/guest-ro|ro|extra|$base/shared"
   "$base/files/settings|$base/guest-file-ro|ro|extra|$base/files/settings"
@@ -35,8 +35,11 @@ for ((i=0; i<100; i++)); do [ -S "$base/data.sock" ] && break; sleep .05; done
 ctl() { "$vp/voidport-ctl" --socket "$base/control.sock" "$@"; }
 RULES_FILE="$base/namespace-rules"
 : > "$RULES_FILE"
+# shellcheck source=/dev/null
 source "$base/rules.sh"
+share_rules "${shares[@]}"
 add_rule hidden "$base/shared-without-value/value"
+# shellcheck source=/dev/null
 source "$base/compose.sh"
 compose_namespace vm "$RULES_FILE" > /dev/null
 socket="$base/data.sock"
@@ -74,7 +77,9 @@ start_mount() {
     pids+=("$!")
   fi
 }
+# shellcheck source=/dev/null
 source "$base/mount-loop.sh"
+mount_shares "$url"
 [ "$(cat "$base/guest-parent/settings")" = 'file contents' ]
 printf 'changed\n' > "$base/guest-rw/value"
 if (printf 'must fail\n' > "$base/guest-ro/value") 2>/dev/null; then
