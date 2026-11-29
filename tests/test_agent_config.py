@@ -14,6 +14,8 @@ SPEC = importlib.util.spec_from_file_location("agent_config", SCRIPT)
 NAME = "test-vm"
 CONFIG = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CONFIG)
+READ_ONLY = CONFIG.MountMode.READ_ONLY
+READ_WRITE = CONFIG.MountMode.READ_WRITE
 
 
 class Console:
@@ -27,7 +29,7 @@ class Console:
 class IsolatedAgentConfigTests(unittest.TestCase):
     def resolve_mounts(self, *lists, base=()):
         documents = {
-            str(index): (CONFIG.USABLE, {"voidport": {"mounts": mounts}}, "")
+            str(index): (CONFIG.Outcome.USABLE, {"voidport": {"mounts": mounts}}, "")
             for index, mounts in enumerate(lists)
         }
         with (
@@ -39,17 +41,17 @@ class IsolatedAgentConfigTests(unittest.TestCase):
             return CONFIG.resolve(Console(), list(documents), base).mounts
 
     def test_base_mounts_come_first_and_lose_their_destination(self):
-        login = (f"/xdg/{NAME}/gh", "/root/.config/gh", "ro")
+        login = CONFIG.Mount(f"/xdg/{NAME}/gh", "/root/.config/gh", READ_ONLY)
         self.assertEqual(
             self.resolve_mounts([{"source": "/srv", "mode": "rw"}], base=[login]),
-            [login, ("/srv", "", "rw")],
+            [login, CONFIG.Mount("/srv", "", READ_WRITE)],
         )
         self.assertEqual(
             self.resolve_mounts(
                 [{"source": "/mine", "path": "/root/.config/gh/", "mode": "rw"}],
                 base=[login],
             ),
-            [("/mine", "/root/.config/gh/", "rw")],
+            [CONFIG.Mount("/mine", "/root/.config/gh/", READ_WRITE)],
         )
 
     def run_tool(self, *arguments, cwd, xdg):
@@ -157,8 +159,8 @@ class IsolatedAgentConfigTests(unittest.TestCase):
                 [{"source": "/project", "path": "/data", "mode": "rw"}],
                 [{"source": "/shared/config.json", "mode": "ro"}],
             ),
-            [("/shared/config.json", "", "ro"), ("/project", "/data", "rw"),
-             ("/checkout", "", "rw")],
+            [CONFIG.Mount("/shared/config.json", "", READ_ONLY), CONFIG.Mount("/project", "/data", READ_WRITE),
+             CONFIG.Mount("/checkout", "", READ_WRITE)],
         )
 
     def test_project_destination_overrides_global_destination(self):
@@ -168,7 +170,7 @@ class IsolatedAgentConfigTests(unittest.TestCase):
                 [{"source": "/shared", "mode": "rw"},
                  {"source": "/global", "mode": "ro"}],
             ),
-            [("/global", "", "ro"), ("/project", "/shared/", "ro")],
+            [CONFIG.Mount("/global", "", READ_ONLY), CONFIG.Mount("/project", "/shared/", READ_ONLY)],
         )
 
     def test_empty_or_invalid_project_mounts_retain_global_mounts(self):
@@ -176,7 +178,7 @@ class IsolatedAgentConfigTests(unittest.TestCase):
             with self.subTest(mounts=mounts):
                 self.assertEqual(
                     self.resolve_mounts(mounts, [{"source": "/shared", "mode": "ro"}]),
-                    [("/shared", "", "ro")],
+                    [CONFIG.Mount("/shared", "", READ_ONLY)],
                 )
 
     def test_one_source_can_have_distinct_guest_destinations(self):
@@ -185,7 +187,7 @@ class IsolatedAgentConfigTests(unittest.TestCase):
                 [{"source": "/shared", "path": "/one", "mode": "ro"}],
                 [{"source": "/shared", "path": "/two", "mode": "ro"}],
             ),
-            [("/shared", "/two", "ro"), ("/shared", "/one", "ro")],
+            [CONFIG.Mount("/shared", "/two", READ_ONLY), CONFIG.Mount("/shared", "/one", READ_ONLY)],
         )
 
     def test_parents_precede_children_within_each_layer(self):
@@ -196,7 +198,7 @@ class IsolatedAgentConfigTests(unittest.TestCase):
              {"source": "/g", "mode": "rw"}],
         )
         self.assertEqual(
-            [source for source, _, _ in mounts],
+            [mount.source for mount in mounts],
             ["/g", "/g-file", "/p", "/p-file"],
         )
 
@@ -254,8 +256,8 @@ class IsolatedAgentConfigTests(unittest.TestCase):
             },
         }
         documents = {
-            "/project": (CONFIG.USABLE, project, ""),
-            "/user": (CONFIG.USABLE, user, ""),
+            "/project": (CONFIG.Outcome.USABLE, project, ""),
+            "/user": (CONFIG.Outcome.USABLE, user, ""),
         }
         console = Console()
         with (
@@ -272,10 +274,10 @@ class IsolatedAgentConfigTests(unittest.TestCase):
                 git_name="Wide",
                 git_email="wide@example.invalid",
                 identity_source="/user",
-                mounts=[("/srv/data", "", "ro")],
-                port_mappings=["8934:127.0.0.40:443"],
-                add_hosts=["project.example:127.0.0.41"],
-                signing_key="",
+                mounts=[CONFIG.Mount("/srv/data", "", READ_ONLY)],
+                port_mappings=[CONFIG.PortMapping(8934, "127.0.0.40", 443)],
+                add_hosts=[CONFIG.AddedHost("project.example", "127.0.0.41")],
+                signing_key=None,
             ),
         )
         self.assertEqual(console.messages, [])
@@ -283,12 +285,12 @@ class IsolatedAgentConfigTests(unittest.TestCase):
     def test_empty_project_list_clears_user_list(self):
         documents = {
             "/project": (
-                CONFIG.USABLE,
+                CONFIG.Outcome.USABLE,
                 {"network": {"portMappings": []}},
                 "",
             ),
             "/user": (
-                CONFIG.USABLE,
+                CONFIG.Outcome.USABLE,
                 {
                     "network": {
                         "portMappings": [
@@ -325,9 +327,9 @@ class IsolatedAgentConfigTests(unittest.TestCase):
 
     def test_the_signing_key_of_the_nearest_layer_wins_apart_from_the_identity(self):
         documents = {
-            "/project": (CONFIG.USABLE, {"git": {"signingKey": "0xAAAA1111BBBB2222"}}, ""),
+            "/project": (CONFIG.Outcome.USABLE, {"git": {"signingKey": "0xAAAA1111BBBB2222"}}, ""),
             "/user": (
-                CONFIG.USABLE,
+                CONFIG.Outcome.USABLE,
                 {"git": {"name": "Wide", "email": "wide@example.invalid",
                          "signingKey": "CCCC3333DDDD4444"}},
                 "",
@@ -341,8 +343,8 @@ class IsolatedAgentConfigTests(unittest.TestCase):
 
     def test_a_signing_key_that_is_not_hex_is_ignored_for_the_next_layer(self):
         documents = {
-            "/project": (CONFIG.USABLE, {"git": {"signingKey": "--armor"}}, ""),
-            "/user": (CONFIG.USABLE, {"git": {"signingKey": "CCCC3333DDDD4444"}}, ""),
+            "/project": (CONFIG.Outcome.USABLE, {"git": {"signingKey": "--armor"}}, ""),
+            "/user": (CONFIG.Outcome.USABLE, {"git": {"signingKey": "CCCC3333DDDD4444"}}, ""),
         }
         console = Console()
         result = self.resolve_documents(documents, console)
@@ -350,8 +352,8 @@ class IsolatedAgentConfigTests(unittest.TestCase):
         self.assertEqual(len(console.messages), 1)
 
     def test_no_signing_key_without_one_in_a_config(self):
-        documents = {"/user": (CONFIG.USABLE, {"git": {"name": "A", "email": "a@b"}}, "")}
-        self.assertEqual(self.resolve_documents(documents, Console()).signing_key, "")
+        documents = {"/user": (CONFIG.Outcome.USABLE, {"git": {"name": "A", "email": "a@b"}}, "")}
+        self.assertEqual(self.resolve_documents(documents, Console()).signing_key, None)
 
     def test_the_tool_prints_the_signing_key_of_the_launch_directory(self):
         with tempfile.TemporaryDirectory() as root:

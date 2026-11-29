@@ -8,17 +8,30 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from enum import Enum
 
 AUXILIARY_CONFIG = "auxiliary-config"
 LEGACY_IN_GIT_DIR = "isolated-identity"
 LEGACY_IN_LAUNCH_DIR = ".isolated-identity"
 GITIGNORE = ".gitignore"
 
-ABSENT = "absent"
-UNREADABLE = "unreadable"
-MALFORMED = "malformed"
-INCOMPLETE = "incomplete"
-USABLE = "usable"
+
+
+class Outcome(Enum):
+    ABSENT = "absent"
+    UNREADABLE = "unreadable"
+    MALFORMED = "malformed"
+    INCOMPLETE = "incomplete"
+    USABLE = "usable"
+
+
+class MountMode(Enum):
+    READ_WRITE = "rw"
+    READ_ONLY = "ro"
+
+
+class MalformedSetting(ValueError):
+    pass
 
 
 SIGNING_KEY = re.compile(r"(0x)?[0-9A-Fa-f]{8,40}")
@@ -38,14 +51,43 @@ class ConfigName:
 
 
 @dataclass(frozen=True)
+class Mount:
+    source: str
+    path: str
+    mode: MountMode
+
+    def output_line(self):
+        return f"mount {self.source}|{self.path}|{self.mode.value}"
+
+
+@dataclass(frozen=True)
+class PortMapping:
+    host_port: int
+    guest_address: str
+    guest_port: int
+
+    def output_line(self):
+        return f"port-mapping {self.host_port}:{self.guest_address}:{self.guest_port}"
+
+
+@dataclass(frozen=True)
+class AddedHost:
+    hostname: str
+    address: str
+
+    def output_line(self):
+        return f"add-host {self.hostname}:{self.address}"
+
+
+@dataclass(frozen=True)
 class ResolvedConfig:
     git_name: str
     git_email: str
     identity_source: str
-    mounts: list
-    port_mappings: list
-    add_hosts: list
-    signing_key: str
+    mounts: list[Mount]
+    port_mappings: list[PortMapping]
+    add_hosts: list[AddedHost]
+    signing_key: str | None
 
 
 @dataclass(frozen=True)
@@ -73,48 +115,48 @@ def read_document(path):
         with open(path, "r", encoding="utf-8") as handle:
             raw = handle.read()
     except FileNotFoundError:
-        return (ABSENT, {}, "")
+        return (Outcome.ABSENT, {}, "")
     except OSError as error:
-        return (UNREADABLE, {}, str(error))
+        return (Outcome.UNREADABLE, {}, str(error))
 
     try:
         parsed = json.loads(raw)
     except ValueError as error:
-        return (MALFORMED, {}, f"not valid JSON: {error}")
+        return (Outcome.MALFORMED, {}, f"not valid JSON: {error}")
     if not isinstance(parsed, dict):
-        return (MALFORMED, {}, "the top level is not a JSON object")
-    return (USABLE, parsed, "")
+        return (Outcome.MALFORMED, {}, "the top level is not a JSON object")
+    return (Outcome.USABLE, parsed, "")
 
 
 def read_identity(document):
     if "git" not in document:
-        return (ABSENT, "", "", "")
+        return (Outcome.ABSENT, "", "", "")
     section = document["git"]
     if not isinstance(section, dict):
-        return (MALFORMED, "", "", 'the "git" key is not a JSON object')
+        return (Outcome.MALFORMED, "", "", 'the "git" key is not a JSON object')
     if "name" not in section and "email" not in section:
-        return (ABSENT, "", "", "")
+        return (Outcome.ABSENT, "", "", "")
 
     name = section.get("name", "")
     email = section.get("email", "")
     if not isinstance(name, str) or not isinstance(email, str):
-        return (MALFORMED, "", "", '"git.name" and "git.email" must be strings')
+        return (Outcome.MALFORMED, "", "", '"git.name" and "git.email" must be strings')
 
     name = name.strip()
     email = email.strip()
     if not name or not email:
-        return (INCOMPLETE, "", "", 'no usable "git.name" and "git.email"')
-    return (USABLE, name, email, "")
+        return (Outcome.INCOMPLETE, "", "", 'no usable "git.name" and "git.email"')
+    return (Outcome.USABLE, name, email, "")
 
 
 def read_signing_key(document):
     section = document.get("git", {})
     if not isinstance(section, dict) or "signingKey" not in section:
-        return (ABSENT, "", "")
+        return None
     key = section["signingKey"]
     if not isinstance(key, str) or not SIGNING_KEY.fullmatch(key.strip()):
-        return (MALFORMED, "", '"git.signingKey" must be a key id or fingerprint in hex')
-    return (USABLE, key.strip(), "")
+        raise MalformedSetting('"git.signingKey" must be a key id or fingerprint in hex')
+    return key.strip()
 
 
 def read_mounts(document, console, where):
@@ -137,7 +179,7 @@ def read_mounts(document, console, where):
             console.say(f'ignoring "voidport.mounts" entry {index} in {where}: {detail}.')
             continue
         mounts.append(
-            (entry["source"].strip(), entry.get("path", "").strip(), entry["mode"])
+            Mount(entry["source"].strip(), entry.get("path", "").strip(), MountMode(entry["mode"]))
         )
     return (True, mounts)
 
@@ -152,8 +194,8 @@ def mount_problem(entry):
         return '"source" must be a non-empty string'
     if not isinstance(path, str):
         return '"path" must be a string'
-    if mode not in ("rw", "ro"):
-        return '"mode" must be "rw" or "ro"'
+    if mode not in {mount_mode.value for mount_mode in MountMode}:
+        return '"mode" must be ' + " or ".join(f'"{mount_mode.value}"' for mount_mode in MountMode)
     for field, value in (("source", source), ("path", path)):
         if "|" in value or "\n" in value:
             return f'"{field}" must not contain a newline or a vertical bar'
@@ -182,7 +224,7 @@ def read_network(document, console, where):
                     )
                     continue
                 mappings.append(
-                    f'{entry["hostPort"]}:{entry["guestAddress"].strip()}:{entry["guestPort"]}'
+                    PortMapping(entry["hostPort"], entry["guestAddress"].strip(), entry["guestPort"])
                 )
 
     hosts_present = "addHosts" in section
@@ -200,7 +242,7 @@ def read_network(document, console, where):
                         f'ignoring "network.addHosts" entry {index} in {where}: {detail}.'
                     )
                     continue
-                hosts.append(f'{entry["hostname"].strip()}:{entry["address"].strip()}')
+                hosts.append(AddedHost(entry["hostname"].strip(), entry["address"].strip()))
 
     return (mappings_present, mappings, hosts_present, hosts)
 
@@ -342,12 +384,12 @@ def migrate(legacy_path, config_path, console, on_migrated=lambda: None):
         return
 
     outcome, document, detail = read_document(config_path)
-    if outcome == USABLE:
+    if outcome == Outcome.USABLE:
         outcome, _, _, detail = read_identity(document)
-    if outcome != USABLE:
+    if outcome != Outcome.USABLE:
         console.say(
             f"{config_path} did not read back as a usable config "
-            f"({detail or outcome}), so {legacy_path} was left alone."
+            f"({detail or outcome.value}), so {legacy_path} was left alone."
         )
         try:
             os.unlink(config_path)
@@ -481,7 +523,7 @@ def stored_logins(config):
     for name, login in STORED_LOGINS.items():
         directory = login_dir(config, name)
         if directory and os.path.isfile(os.path.join(directory, login.marker)):
-            logins[name] = (directory, login.guest_path, "ro")
+            logins[name] = Mount(directory, login.guest_path, MountMode.READ_ONLY)
     return logins
 
 
@@ -513,8 +555,7 @@ def resolve(console, paths, base_mounts=()):
     def add_mount_layer(entries):
         group = []
         for mount in entries:
-            source, destination, _ = mount
-            destination = os.path.normpath(destination or os.path.realpath(source))
+            destination = os.path.normpath(mount.path or os.path.realpath(mount.source))
             if destination not in mount_destinations:
                 mount_destinations.add(destination)
                 group.append((destination, mount))
@@ -524,15 +565,15 @@ def resolve(console, paths, base_mounts=()):
     found_port_mappings = False
     add_hosts = []
     found_add_hosts = False
-    signing_key = ""
+    signing_key = None
     for path in paths:
         outcome, document, detail = read_document(path)
-        if outcome == ABSENT:
+        if outcome == Outcome.ABSENT:
             continue
-        if outcome != USABLE:
-            console.say(f"ignoring {path}: {detail or outcome}.")
+        if outcome != Outcome.USABLE:
+            console.say(f"ignoring {path}: {detail or outcome.value}.")
             if not unusable:
-                unusable = f"{path} is present but {detail or outcome}"
+                unusable = f"{path} is present but {detail or outcome.value}"
             continue
 
         _, entries = read_mounts(document, console, path)
@@ -549,20 +590,21 @@ def resolve(console, paths, base_mounts=()):
                 found_add_hosts = True
                 add_hosts = hosts
 
-        if not signing_key:
-            outcome, signing_key, detail = read_signing_key(document)
-            if outcome == MALFORMED:
-                console.say(f"ignoring the signing key in {path}: {detail}.")
+        if signing_key is None:
+            try:
+                signing_key = read_signing_key(document)
+            except MalformedSetting as error:
+                console.say(f"ignoring the signing key in {path}: {error}.")
 
         if identity:
             continue
         outcome, name, email, detail = read_identity(document)
-        if outcome == USABLE:
+        if outcome == Outcome.USABLE:
             identity = (name, email, path)
-        elif outcome != ABSENT:
-            console.say(f"ignoring the identity in {path}: {detail or outcome}.")
+        elif outcome != Outcome.ABSENT:
+            console.say(f"ignoring the identity in {path}: {detail or outcome.value}.")
             if not unusable:
-                unusable = f"{path} is present but {detail or outcome}"
+                unusable = f"{path} is present but {detail or outcome.value}"
 
     add_mount_layer(base_mounts)
     mounts = [mount for group in reversed(mount_groups) for _, mount in group]
@@ -628,16 +670,16 @@ def print_auxiliary(config, console, name):
         return 1
     path = os.path.join(home, AUXILIARY_CONFIG)
     outcome, document, detail = read_document(path)
-    if outcome == USABLE:
-        for source, mount_path, mode in read_mounts(document, console, path)[1]:
-            print(f"mount {source}|{mount_path}|{mode}")
+    if outcome == Outcome.USABLE:
+        for mount in read_mounts(document, console, path)[1]:
+            print(mount.output_line())
         entry = auxiliary_entry(document, name, console, path)
         for tag, port in read_auxiliary_ports(entry, name, console, path):
             print(f"{tag} {port}")
         for key in read_auxiliary_keys(entry, name, console, path):
             print(f"authorized-key {key}")
-    elif outcome != ABSENT:
-        console.say(f"ignoring {path}: {detail or outcome}.")
+    elif outcome != Outcome.ABSENT:
+        console.say(f"ignoring {path}: {detail or outcome.value}.")
     print(f"config-path {path}")
     return 0
 
@@ -706,14 +748,10 @@ def main(argv):
     print(f"identity-name {resolved.git_name}")
     print(f"identity-email {resolved.git_email}")
     print(f"identity-source {resolved.identity_source}")
-    if resolved.signing_key:
+    if resolved.signing_key is not None:
         print(f"signing-key {resolved.signing_key}")
-    for mount_source, mount_path, mode in resolved.mounts:
-        print(f"mount {mount_source}|{mount_path}|{mode}")
-    for mapping in resolved.port_mappings:
-        print(f"port-mapping {mapping}")
-    for host in resolved.add_hosts:
-        print(f"add-host {host}")
+    for entry in [*resolved.mounts, *resolved.port_mappings, *resolved.add_hosts]:
+        print(entry.output_line())
     for tool, mount in logins.items():
         if mount in resolved.mounts:
             print(f"login {tool}")
