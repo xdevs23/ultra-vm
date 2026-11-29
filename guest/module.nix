@@ -486,10 +486,10 @@ in
         description = "Program the session runs, with the arguments given to the launcher.";
       };
 
-      program = lib.mkOption {
-        type = lib.types.path;
-        default = "${pkgs.bashInteractive}/bin/bash";
-        description = "Executable of the session that the memory rescue never stops.";
+      programs = lib.mkOption {
+        type = lib.types.listOf lib.types.path;
+        default = [ "${pkgs.bashInteractive}/bin/bash" ];
+        description = "Executables of the session that the memory rescue never stops, unless one of them runs under another.";
       };
     };
   };
@@ -648,7 +648,7 @@ in
         ISOLATED_VM_STORE_VOLUME = config.microvm.writableStoreOverlay;
         ISOLATED_VM_NIX = "${config.nix.package}/bin/nix";
         ISOLATED_VM_TRIM = "${trimScript}";
-        ISOLATED_VM_SESSION_PROGRAM = "${cfg.session.program}";
+        ISOLATED_VM_SESSION_PROGRAMS = lib.concatStringsSep ":" cfg.session.programs;
         ISOLATED_VM_PROTECTED_PACKAGES = lib.concatStringsSep ":" [
           "${voidport}"
           "${config.services.openssh.package}"

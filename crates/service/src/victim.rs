@@ -8,11 +8,11 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const SESSION_PROGRAM: &str = "ISOLATED_VM_SESSION_PROGRAM";
+const SESSION_PROGRAMS: &str = "ISOLATED_VM_SESSION_PROGRAMS";
 const PROTECTED_PACKAGES: &str = "ISOLATED_VM_PROTECTED_PACKAGES";
 
 pub struct Protection {
-    session_program: PathBuf,
+    session_programs: Vec<PathBuf>,
     packages: Vec<PathBuf>,
 }
 
@@ -49,12 +49,14 @@ fn resolve(path: PathBuf) -> Result<PathBuf, ProtectionError> {
 
 impl Protection {
     pub fn from_env() -> Result<Self, ProtectionError> {
-        let session_program =
-            std::env::var_os(SESSION_PROGRAM).ok_or(ProtectionError::Unset(SESSION_PROGRAM))?;
+        let session_programs =
+            std::env::var_os(SESSION_PROGRAMS).ok_or(ProtectionError::Unset(SESSION_PROGRAMS))?;
         let packages = std::env::var_os(PROTECTED_PACKAGES)
             .ok_or(ProtectionError::Unset(PROTECTED_PACKAGES))?;
         Ok(Protection {
-            session_program: resolve(session_program.into())?,
+            session_programs: std::env::split_paths(&session_programs)
+                .map(resolve)
+                .collect::<Result<_, _>>()?,
             packages: std::env::split_paths(&packages)
                 .map(resolve)
                 .collect::<Result<_, _>>()?,
@@ -74,7 +76,11 @@ impl Protection {
             .collect();
         let sessions: HashSet<Pid> = candidates
             .iter()
-            .filter(|candidate| candidate.runs(&self.session_program))
+            .filter(|candidate| {
+                self.session_programs
+                    .iter()
+                    .any(|program| candidate.runs(program))
+            })
             .map(|candidate| candidate.pid)
             .collect();
         let packaged = candidates
@@ -225,6 +231,7 @@ mod tests {
     use super::*;
 
     const SESSION: &str = "/nix/store/session/bin/session";
+    const OTHER_SESSION: &str = "/nix/store/other-session/bin/other-session";
     const VOIDPORT: &str = "/nix/store/voidport";
     const MIB: u64 = 1 << 20;
 
@@ -234,7 +241,7 @@ mod tests {
 
     fn protection() -> Protection {
         Protection {
-            session_program: SESSION.into(),
+            session_programs: vec![SESSION.into(), OTHER_SESSION.into()],
             packages: vec![VOIDPORT.into()],
         }
     }
@@ -276,6 +283,25 @@ mod tests {
             process(14, 13, SESSION, 3000),
         ];
         assert_eq!(chosen(&nested), Some(14));
+    }
+
+    #[test]
+    fn any_session_program_can_be_the_session() {
+        let session = [
+            process(12, 1, OTHER_SESSION, 6000),
+            process(13, 12, "/nix/store/bash/bin/bash", 5),
+            process(14, 13, "/nix/store/node/bin/node", 3000),
+        ];
+        assert_eq!(chosen(&session), Some(14));
+    }
+
+    #[test]
+    fn a_session_program_that_another_one_started_can_be_stopped() {
+        let nested = [
+            process(12, 1, SESSION, 100),
+            process(13, 12, OTHER_SESSION, 3000),
+        ];
+        assert_eq!(chosen(&nested), Some(13));
     }
 
     #[test]
