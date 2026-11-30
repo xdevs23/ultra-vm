@@ -3,13 +3,20 @@ use nix::libc;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 const PUSH: u8 = 0;
 const ATTACH: u8 = 1;
 const WINCH: u8 = 3;
 const REDRAW: u8 = 4;
 
-const REDRAW_UNSPEC: u8 = 0;
+const REDRAW_WINCH: u8 = 3;
+
+// Linux delivers SIGWINCH as a standard signal, so two resizes that land before the guest
+// handles the first collapse into one, and the guest reads back the size it already had.
+// Holding the narrower size briefly gives the guest's event loop time to observe it.
+const NARROWER_SIZE_HELD: Duration = Duration::from_millis(50);
 
 const PAYLOAD: usize = 8;
 const _: () = assert!(std::mem::size_of::<libc::winsize>() == PAYLOAD);
@@ -70,7 +77,8 @@ impl Client {
             },
         };
         self.resize(narrower)?;
-        self.send(packet(REDRAW, REDRAW_UNSPEC, winsize(size)))
+        thread::sleep(NARROWER_SIZE_HELD);
+        self.send(packet(REDRAW, REDRAW_WINCH, winsize(size)))
     }
 
     pub fn leave(&self) {

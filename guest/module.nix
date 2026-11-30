@@ -700,7 +700,7 @@ in
         USER = "root";
         LOGNAME = "root";
       };
-      serviceConfig.ExecStart = "${pkgs.bashInteractive}/bin/bash -l -c 'exec ${pkgs.dtach}/bin/dtach -N ${sessionSocket} -r ctrl_l ${sessionScript}'";
+      serviceConfig.ExecStart = "${pkgs.bashInteractive}/bin/bash -l -c 'exec ${pkgs.dtach}/bin/dtach -N ${sessionSocket} -r winch ${sessionScript}'";
     };
 
     systemd.services.isolated-vm-voidport = {
@@ -783,7 +783,7 @@ in
           ;;
       esac
       if [ -n "''${SSH_CONNECTION:-}" ] && [ -t 0 ] && [ ! -e ${auxiliaryNameFile} ]; then
-        exec ${pkgs.dtach}/bin/dtach -A ${sessionSocket} -r ctrl_l ${sessionScript}
+        exec ${pkgs.dtach}/bin/dtach -A ${sessionSocket} -r winch ${sessionScript}
       fi
     '';
 

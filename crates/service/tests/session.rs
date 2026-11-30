@@ -54,7 +54,7 @@ impl Fixture {
         write_executable(
             &start,
             &format!(
-                "#!/bin/sh\nexec {dtach} -n {} -r ctrl_l sh -c '{program}'\n",
+                "#!/bin/sh\nexec {dtach} -n {} -r winch sh -c '{program}'\n",
                 socket.display()
             ),
         );
@@ -484,4 +484,36 @@ fn a_redraw_at_an_unchanged_size_still_signals_a_window_change() {
     drain(&mut host, Duration::from_millis(500));
     send(&mut host, ToGuest::Redraw(SIZE));
     wait_for(&mut host, "resized");
+}
+
+#[test]
+fn a_redraw_injects_no_ctrl_l_into_a_guest_reading_raw_input() {
+    let fixture = Fixture::new(
+        "stty raw -echo min 1; echo ready; until [ \"$byte\" = 78 ]; do byte=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d \" \"); printf \"[%s]\" $byte; done",
+    );
+    let mut host = fixture.attach(TOKEN, SIZE);
+    wait_for(&mut host, "ready");
+    send(&mut host, ToGuest::Redraw(SIZE));
+    typed(&mut host, "x");
+    let seen = wait_for(&mut host, "[78]");
+    assert!(
+        !seen.contains("[0c]"),
+        "the redraw typed a Ctrl+L into the guest; saw {seen:?}"
+    );
+}
+
+#[test]
+fn a_redraw_lets_the_guest_see_the_narrower_size_before_it_is_restored() {
+    let fixture = Fixture::new(
+        "trap \"stty size\" WINCH; head -c 1 >/dev/null; exec 3<&0; cat <&3 >/dev/null & echo ready; until wait $!; do :; done",
+    );
+    let mut host = fixture.attach(TOKEN, SIZE);
+    typed(&mut host, "go\r");
+    wait_for(&mut host, "ready");
+    send(&mut host, ToGuest::Redraw(SIZE));
+    let seen = wait_for(&mut host, "40 120");
+    assert!(
+        seen.contains("40 119"),
+        "the narrower size was coalesced away before the guest read it; saw {seen:?}"
+    );
 }
