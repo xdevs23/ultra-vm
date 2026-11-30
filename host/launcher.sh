@@ -751,4 +751,4 @@ if ! kill -0 "$VM_PID" 2>/dev/null; then
 else
   echo "$PROG: the guest never came up." >&2
 fi
-exit 1
+false
