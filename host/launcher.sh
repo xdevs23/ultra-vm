@@ -85,9 +85,17 @@ SSH_UP=""
 VM_PID=""
 cleanup() {
   [ -n "$HANDOFF" ] && return 0
-  if [ -f "$VM_DIR/serial.log" ]; then
+  if [ -s "$VM_DIR/serial.log" ]; then
     echo "$PROG: guest boot failed — last serial log lines:" >&2
     tail -20 "$VM_DIR/serial.log" >&2 || true
+  fi
+  if [ -s "$VM_DIR/gpu-relay.log" ]; then
+    echo "$PROG: last GPU relay log lines:" >&2
+    tail -20 "$VM_DIR/gpu-relay.log" >&2 || true
+  fi
+  if [ -s "$VM_DIR/supervise.log" ]; then
+    echo "$PROG: last supervisor log lines:" >&2
+    tail -20 "$VM_DIR/supervise.log" >&2 || true
   fi
   [ -n "$VM_PID" ] && kill -- "-$VM_PID" 2>/dev/null || true
   rm -rf "$VM_DIR" 2>/dev/null || true
@@ -549,7 +557,10 @@ case "$MEM$VCPU" in
     exit 1 ;;
 esac
 
-if GPU_NODE="$(@relayLauncher@ render-node)"; then
+GPU_NODE=
+if [ "${ISOLATED_VM_GPU:-true}" = "false" ] || [ "${ISOLATED_VM_GPU:-true}" = "0" ]; then
+  :
+elif GPU_NODE="$(@relayLauncher@ render-node)"; then
   printf '%s\n' "$GPU_NODE" > "$VM_DIR/gpu-render-node"
 else
   GPU_NODE=
@@ -696,6 +707,7 @@ print(json.load(sys.stdin)[0].get("prefsrc", ""))
   echo "$PROG: $AUX_NAME listens on TCP port $AUX_PORT and serves this host's folders on TCP port $AUX_FILE_PORT; a firewall here has to let both in" >&2
   echo "connect from a VM with:" >&2
   echo "  isolated-vm-auxiliary connect --target ${_address:-<this machine>}:$AUX_PORT --name $AUX_NAME" >&2
+  : > "$VM_DIR/handed-off"
   HANDOFF=1
   if [ -n "$AUX_DETACH" ]; then
     echo "$PROG: running detached (attach with 'isolated-vm-attach $AUX_NAME', stop with 'isolated-vm-manager stop $AUX_NAME')" >&2
@@ -728,10 +740,15 @@ if [ -n "$SSH_UP" ]; then
     exit 1
   fi
 
+  : > "$VM_DIR/handed-off"
   HANDOFF=1
   echo "$PROG: attached (detach with ^\\, stop with 'isolated-vm-manager stop $VM_ID')" >&2
   exec @attach@ "$VM_ID"
 fi
 
-echo "$PROG: the guest never came up; serial boot log: $VM_DIR/serial.log" >&2
-wait "$VM_PID"
+if ! kill -0 "$VM_PID" 2>/dev/null; then
+  echo "$PROG: the VM exited during boot." >&2
+else
+  echo "$PROG: the guest never came up." >&2
+fi
+exit 1

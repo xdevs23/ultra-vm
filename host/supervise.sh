@@ -37,7 +37,7 @@ reap() {
     @fileServer@ leave "$NAMESPACE" || true
   fi
 
-  if [ -n "$QEMU_PID" ]; then
+  if [ -n "$QEMU_PID" ] && [ -f "$VM_DIR/handed-off" ]; then
     case "$VM_DIR" in
       */vms/*)
         cd /
