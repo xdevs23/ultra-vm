@@ -489,9 +489,10 @@ fn a_redraw_at_an_unchanged_size_still_signals_a_window_change() {
 #[test]
 fn a_redraw_injects_no_ctrl_l_into_a_guest_reading_raw_input() {
     let fixture = Fixture::new(
-        "stty raw -echo min 1; echo ready; until [ \"$byte\" = 78 ]; do byte=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d \" \"); printf \"[%s]\" $byte; done",
+        "read line; stty raw -echo min 1; echo ready; until [ \"$byte\" = 78 ]; do byte=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d \" \"); printf \"[%s]\" $byte; done",
     );
     let mut host = fixture.attach(TOKEN, SIZE);
+    typed(&mut host, "go\r");
     wait_for(&mut host, "ready");
     send(&mut host, ToGuest::Redraw(SIZE));
     typed(&mut host, "x");
