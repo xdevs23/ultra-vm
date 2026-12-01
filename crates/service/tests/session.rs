@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vm_channel::frame;
@@ -91,7 +91,8 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Ok(mut client) = dtach::Client::attach(&self.session.socket, SIZE) {
+        if let Ok(mut client) = dtach::Client::connect(&self.session.socket) {
+            let _ = client.redraw(SIZE);
             let _ = client.push(b"\x03\x04");
             client.leave();
         }
@@ -517,4 +518,133 @@ fn a_redraw_lets_the_guest_see_the_narrower_size_before_it_is_restored() {
         seen.contains("40 119"),
         "the narrower size was coalesced away before the guest read it; saw {seen:?}"
     );
+}
+
+const MODE_SETTING_PROGRAM: &str = "trap \"echo repainted\" WINCH; exec 3<&0; while read line <&3; do case $line in modes) printf \"\\033[?1049h\\033[?1000h\\033[?1006h\\033[?2026h\\033]0;mode test\\007\"; echo emitted;; ping) echo pong;; bye) exit;; esac; done & until wait $!; do :; done";
+
+const RESTORED: [&str; 4] = [
+    "\x1b[?1049h",
+    "\x1b[?1000h",
+    "\x1b[?1006h",
+    "\x1b]0;mode test\x07",
+];
+
+fn before_the_repaint(host: &mut UnixStream) -> String {
+    let mut seen = wait_for(host, "repainted");
+    seen.truncate(seen.find("repainted").unwrap());
+    seen
+}
+
+fn assert_restored_before_the_repaint(host: &mut UnixStream) {
+    let seen = before_the_repaint(host);
+    for expected in RESTORED {
+        assert!(
+            seen.contains(expected),
+            "{expected:?} did not arrive before the repaint; saw {seen:?}"
+        );
+    }
+    assert!(
+        !seen.contains("\x1b[?2026h"),
+        "synchronized output was restarted; saw {seen:?}"
+    );
+}
+
+fn read_session_until(output: &mut UnixStream, wanted: &str) {
+    let mut seen = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains(wanted) {
+        let read = output.read(&mut buffer).unwrap();
+        assert!(read > 0, "the session ended before {wanted:?}");
+        seen.extend_from_slice(&buffer[..read]);
+    }
+}
+
+fn hang_up(mut host: UnixStream, served: JoinHandle<io::Result<()>>) {
+    host.shutdown(std::net::Shutdown::Write).unwrap();
+    while frame::read_frame::<_, ToHost>(&mut host).is_ok() {}
+    served.join().unwrap().unwrap();
+}
+
+fn set_modes_with_no_terminal_attached(fixture: &Fixture) {
+    let mut beside = dtach::Client::connect(&fixture.session.socket).unwrap();
+    let mut output = beside.output().unwrap();
+    output
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    beside.push(b"modes\r").unwrap();
+    read_session_until(&mut output, "emitted");
+    beside.leave();
+}
+
+#[test]
+fn a_terminal_attaching_later_gets_the_modes_before_the_repaint() {
+    let fixture = Fixture::new(MODE_SETTING_PROGRAM);
+    let (mut first, served) = fixture.serve(TOKEN, SIZE);
+    typed(&mut first, "modes\r");
+    wait_for(&mut first, "emitted");
+    hang_up(first, served);
+
+    let mut later = fixture.attach(TOKEN, SIZE);
+    assert_restored_before_the_repaint(&mut later);
+}
+
+#[test]
+fn modes_set_while_no_terminal_is_attached_are_restored() {
+    let fixture = Fixture::new(MODE_SETTING_PROGRAM);
+    let (first, served) = fixture.serve(TOKEN, SIZE);
+    hang_up(first, served);
+
+    set_modes_with_no_terminal_attached(&fixture);
+
+    let mut later = fixture.attach(TOKEN, SIZE);
+    assert_restored_before_the_repaint(&mut later);
+}
+
+#[test]
+fn a_session_started_before_any_terminal_attached_is_tracked_from_its_start() {
+    let fixture = Fixture::new(MODE_SETTING_PROGRAM);
+    let (tracked, tracking) = mpsc::channel();
+    {
+        let session = Arc::clone(&fixture.session);
+        thread::spawn(move || {
+            for outcome in session.track_modes_of_each_start().unwrap() {
+                if tracked.send(outcome).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    assert!(Command::new(&fixture.session.start)
+        .status()
+        .unwrap()
+        .success());
+    tracking.recv().unwrap().unwrap();
+
+    set_modes_with_no_terminal_attached(&fixture);
+
+    let mut first = fixture.attach(TOKEN, SIZE);
+    assert_restored_before_the_repaint(&mut first);
+}
+
+#[test]
+fn a_restarted_session_gets_none_of_the_modes_of_the_one_that_ended() {
+    let fixture = Fixture::new(MODE_SETTING_PROGRAM);
+    let (mut first, served) = fixture.serve(TOKEN, SIZE);
+    typed(&mut first, "modes\r");
+    wait_for(&mut first, "emitted");
+    typed(&mut first, "bye\r");
+    while frame::read_frame::<_, ToHost>(&mut first).is_ok() {}
+    served.join().unwrap().unwrap();
+
+    let mut restarted = fixture.attach(TOKEN, SIZE);
+    typed(&mut restarted, "ping\r");
+    let mut seen = wait_for(&mut restarted, "pong");
+    send(&mut restarted, ToGuest::Redraw(SIZE));
+    seen.push_str(&before_the_repaint(&mut restarted));
+    for stale in RESTORED {
+        assert!(
+            !seen.contains(stale),
+            "{stale:?} of the ended session was restored; saw {seen:?}"
+        );
+    }
 }

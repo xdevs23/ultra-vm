@@ -1,11 +1,14 @@
 pub mod clipboard;
 pub mod guest;
+mod mode_tracker;
+pub mod modes;
 pub mod outbox;
 #[cfg(test)]
 mod stalled_host;
 
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 pub const PORT: u32 = 1025;
@@ -48,4 +51,10 @@ pub enum ToHost {
     Refused(String),
     Output(ByteBuf),
     Clipboard { id: u64, argv: Vec<String> },
+}
+
+fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

@@ -1,6 +1,6 @@
 use crate::clipboard::Clipboard;
-use crate::modes::Modes;
 use crate::registry::Vm;
+use isolated_vm_service::session::modes::Modes;
 use isolated_vm_service::session::{Hello, Size, ToGuest, ToHost, PORT, STALL_LIMIT, VERSION};
 use serde_bytes::ByteBuf;
 use std::fmt;

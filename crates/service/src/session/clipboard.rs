@@ -1,12 +1,12 @@
 use super::outbox::Outbox;
-use super::CLIPBOARD_TIMEOUT;
+use super::{lock, CLIPBOARD_TIMEOUT};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pasted {
@@ -114,12 +114,6 @@ impl Clipboard {
         reply.extend_from_slice(&pasted.stdout);
         connection.write_all(&reply)
     }
-}
-
-fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use super::clipboard::{Clipboard, Pasted};
+use super::mode_tracker::ModeTracker;
 use super::outbox::Outbox;
-use super::{Hello, Size, ToGuest, ToHost, STALL_LIMIT, TO_GUEST_LIMIT, VERSION};
+use super::{lock, Hello, ToGuest, ToHost, STALL_LIMIT, TO_GUEST_LIMIT, VERSION};
 use crate::dtach;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -67,6 +68,7 @@ pub struct Session {
     pub clipboard: Clipboard,
     pub stall_limit: Duration,
     starting: Mutex<()>,
+    mode_tracker: Mutex<Option<ModeTracker>>,
 }
 
 impl Session {
@@ -78,7 +80,15 @@ impl Session {
             clipboard: Clipboard::default(),
             stall_limit: STALL_LIMIT,
             starting: Mutex::new(()),
+            mode_tracker: Mutex::new(None),
         }
+    }
+
+    pub fn track_modes_of_each_start(
+        &self,
+    ) -> io::Result<impl Iterator<Item = io::Result<()>> + '_> {
+        Ok(dtach::each_socket_change(&self.socket)?
+            .map(|change| change.and_then(|()| self.track_modes())))
     }
 
     pub fn serve<C: Connection>(&self, mut host: C) -> io::Result<()> {
@@ -90,8 +100,8 @@ impl Session {
         if let Err(reason) = self.admit(&hello) {
             return frame::write_frame(&mut host, &ToHost::Refused(reason));
         }
-        let mut client = match self.join(hello.size) {
-            Ok(client) => client,
+        let (mut client, replay) = match self.join() {
+            Ok(joined) => joined,
             Err(error) => {
                 let reason = format!("the session could not be joined: {error}");
                 return frame::write_frame(&mut host, &ToHost::Refused(reason));
@@ -101,6 +111,9 @@ impl Session {
         let output = client.output()?;
         let mut writing_end = host.try_clone()?;
         let outbox = Arc::new(Outbox::default());
+        if !replay.is_empty() {
+            let _an_outbox_nothing_took_from_yet_is_open = outbox.output(replay);
+        }
         let route = self.clipboard.attach(Arc::clone(&outbox));
         let writer = {
             let outbox = Arc::clone(&outbox);
@@ -117,8 +130,12 @@ impl Session {
             })
         };
 
+        let mut sent = client.redraw(hello.size);
         let ended = loop {
-            let sent = match frame::read_frame_within::<_, ToGuest>(&mut host, TO_GUEST_LIMIT) {
+            if sent.is_err() {
+                break Ok(());
+            }
+            sent = match frame::read_frame_within::<_, ToGuest>(&mut host, TO_GUEST_LIMIT) {
                 Ok(ToGuest::Input(input)) => {
                     self.clipboard.typed(&route);
                     client.push(&input)
@@ -133,9 +150,6 @@ impl Session {
                 Err(ReadError::Closed) => break Ok(()),
                 Err(error) => break Err(error.into()),
             };
-            if sent.is_err() {
-                break Ok(());
-            }
         };
         self.clipboard.detach(&route);
         client.leave();
@@ -158,13 +172,10 @@ impl Session {
         Ok(())
     }
 
-    fn join(&self, size: Size) -> io::Result<dtach::Client> {
-        let _starting = self
-            .starting
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(client) = dtach::Client::attach(&self.socket, size) {
-            return Ok(client);
+    fn join(&self) -> io::Result<(dtach::Client, Vec<u8>)> {
+        let _starting = lock(&self.starting);
+        if let Ok(joined) = self.attach() {
+            return Ok(joined);
         }
         let status = Command::new(&self.start).status()?;
         if !status.success() {
@@ -172,12 +183,31 @@ impl Session {
         }
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
-            match dtach::Client::attach(&self.socket, size) {
-                Ok(client) => return Ok(client),
+            match self.attach() {
+                Ok(joined) => return Ok(joined),
                 Err(error) if Instant::now() >= deadline => return Err(error),
                 Err(_) => thread::sleep(Duration::from_millis(50)),
             }
         }
+    }
+
+    fn attach(&self) -> io::Result<(dtach::Client, Vec<u8>)> {
+        let mut slot = lock(&self.mode_tracker);
+        if let Some(tracker) = slot.as_ref().filter(|tracker| tracker.is_tracking()) {
+            let client = dtach::Client::connect(&self.socket)?;
+            return Ok((client, tracker.replay()));
+        }
+        let (tracked, client) = dtach::Client::connect_pair(&self.socket)?;
+        let tracker = slot.insert(ModeTracker::start(tracked)?);
+        Ok((client, tracker.replay()))
+    }
+
+    fn track_modes(&self) -> io::Result<()> {
+        let mut slot = lock(&self.mode_tracker);
+        if !slot.as_ref().is_some_and(ModeTracker::is_tracking) {
+            *slot = Some(ModeTracker::start(dtach::Client::connect(&self.socket)?)?);
+        }
+        Ok(())
     }
 }
 

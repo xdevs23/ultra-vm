@@ -11,6 +11,13 @@ const SYNCHRONIZED_OUTPUT: u16 = 2026;
 
 const MODIFY_OTHER_KEYS: u16 = 4;
 
+pub fn title_sequence(title: &[u8]) -> Vec<u8> {
+    let mut sequence = b"\x1b]0;".to_vec();
+    sequence.extend_from_slice(title);
+    sequence.push(0x07);
+    sequence
+}
+
 #[derive(Default)]
 struct State {
     private: BTreeMap<u16, bool>,
@@ -20,6 +27,7 @@ struct State {
     title_changed: bool,
 }
 
+#[derive(Default)]
 pub struct Modes {
     parser: Parser,
     state: State,
@@ -28,11 +36,7 @@ pub struct Modes {
 
 impl Modes {
     pub fn new() -> Self {
-        Self {
-            parser: Parser::new(),
-            state: State::default(),
-            in_sequence: false,
-        }
+        Self::default()
     }
 
     pub fn observe(&mut self, output: &[u8]) {
@@ -93,6 +97,14 @@ impl Modes {
         }
         if let Some(level) = self.state.other_keys {
             out.extend_from_slice(format!("\x1b[>{MODIFY_OTHER_KEYS};{level}m").as_bytes());
+        }
+        out
+    }
+
+    pub fn replay(&self) -> Vec<u8> {
+        let mut out = self.on();
+        if let Some(title) = self.title() {
+            out.extend_from_slice(&title_sequence(title));
         }
         out
     }
@@ -280,6 +292,20 @@ mod tests {
         modes.observe(b"\x1b]2;one;two\x1b\\");
         assert_eq!(modes.title(), Some(&b"one;two"[..]));
         assert!(modes.title_changed());
+    }
+
+    #[test]
+    fn a_replay_restores_the_modes_and_the_title_but_never_synchronized_output() {
+        let modes = read("\x1b[?1049h\x1b[?1000h\x1b[?2026h\x1b[?25l\x1b]2;one;two\x1b\\");
+        assert_eq!(
+            text(modes.replay()),
+            "\x1b[?25l\x1b[?1000h\x1b[?1049h\x1b]0;one;two\x07"
+        );
+    }
+
+    #[test]
+    fn a_replay_of_an_untouched_terminal_is_empty() {
+        assert_eq!(text(read("plain text").replay()), "");
     }
 
     #[test]

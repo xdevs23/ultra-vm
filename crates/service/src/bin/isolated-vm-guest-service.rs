@@ -31,6 +31,10 @@ fn main() {
                 let session = Arc::clone(&session);
                 thread::spawn(move || serve_clipboard(session, PathBuf::from(socket)));
             }
+            {
+                let session = Arc::clone(&session);
+                thread::spawn(move || track_modes_of_each_start(&session));
+            }
             thread::spawn(move || serve_sessions(session));
         }
         None => log!("no session is configured; only management commands are served"),
@@ -67,6 +71,21 @@ fn serve_clipboard(session: Arc<Session>, socket: PathBuf) {
                 log!("a clipboard call failed: {error}");
             }
         });
+    }
+}
+
+fn track_modes_of_each_start(session: &Session) {
+    let starts = match session.track_modes_of_each_start() {
+        Ok(starts) => starts,
+        Err(error) => {
+            log!("the terminal modes of a session are tracked only from the first terminal attaching to it: {error}");
+            return;
+        }
+    };
+    for tracked in starts {
+        if let Err(error) = tracked {
+            log!("the terminal modes of a newly started session are not tracked: {error}");
+        }
     }
 }
 

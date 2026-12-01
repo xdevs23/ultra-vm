@@ -3,7 +3,6 @@ mod chain;
 mod clipboard;
 mod exit_log;
 mod keys;
-mod modes;
 mod registry;
 mod screens;
 mod session;

@@ -2,6 +2,7 @@ use super::{Event, Exit, Notice, Screen};
 use crate::keys::Typed;
 use crate::session::Session;
 use crate::terminal::Terminal;
+use isolated_vm_service::session::modes;
 use isolated_vm_service::session::{Size, ToHost};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -39,21 +40,20 @@ impl SessionScreen {
         let Some(title) = self.session.modes.title() else {
             return Ok(());
         };
-        let mut sequence = b"\x1b]0;".to_vec();
+        let mut window_title = Vec::new();
         if self.waiting > 0 {
             let noun = if self.waiting == 1 {
                 "request"
             } else {
                 "requests"
             };
-            sequence
+            window_title
                 .extend_from_slice(format!("{} {noun} waiting \u{b7} ", self.waiting).as_bytes());
         }
-        sequence.extend_from_slice(title);
-        sequence.push(0x07);
+        window_title.extend_from_slice(title);
         self.title_marked = self.waiting > 0;
         self.title_owed = false;
-        terminal.write(&sequence)
+        terminal.write(&modes::title_sequence(&window_title))
     }
 
     fn write_owed_title(&mut self, terminal: &mut Terminal) -> io::Result<()> {
