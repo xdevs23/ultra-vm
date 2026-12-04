@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -133,9 +134,19 @@ class VmGcRootTests(unittest.TestCase):
             'case "$1" in join) echo 1024 ;; keep) exec tail -f /dev/null ;; esac\n')
         broker = self.base / "broker"
         broker.write_text('mkdir -p "$1/hostdo"; touch "$1/hostdo/ready"\n')
+        voidport_keeper = self.base / "voidport-keeper"
+        voidport_keeper.write_text(
+            f"{sys.executable} -c 'import socket, sys; "
+            "socket.socket(socket.AF_UNIX).bind(sys.argv[1])' \"$2\"\n"
+            "exec tail -f /dev/null\n")
         supervisor = (ROOT / "host/supervise.sh").read_text()
         for name, command in {
             "@fileServer@": f"bash {file_server}",
+            "@voidportKeeper@": f"bash {voidport_keeper}",
+            "@voidportSocket@": "voidport.sock",
+            "@voidportTag@": "voidport-test",
+            "@voidportQueues@": "1",
+            "@voidportDaxWindow@": "0",
             "@setpriv@": "setpriv",
             "@hostdoBroker@": f"bash {broker}",
             "@hostService@": "true",

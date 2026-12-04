@@ -53,29 +53,24 @@ $base/files/settings $base/guest-parent/settings direct file rw
 $base/shared $base/guest-rw direct directory rw
 $base/shared-without-value $base/guest-without-value direct directory ro
 TABLE
-bind_file() {
-  for ((attempt=0; attempt<100; attempt++)); do mountpoint -q "$1" && break; sleep .05; done
-  mount --bind "$1/$2" "$3"
-}
-start_mount() {
-  local post="" target="${!#}"
+voidport() {
+  local target="${!#}" client
+  [ "$1" = mount ] || return 1
+  shift
   if [ "$target" = "$base/staging/launch-3" ]; then
     mountpoint -q "$base/guest-parent"
     mountpoint -q "$base/guest-ro"
     mountpoint -q "$base/guest-file-ro"
   fi
-  while [ "$1" != voidport ]; do
-    case "$1" in --property=ExecStartPost=*) post="${1#--property=ExecStartPost=}" ;; esac
-    shift
+  "$vp/voidport" mount "$@" > "$base/client-${#pids[@]}.log" 2>&1 &
+  client=$!
+  pids+=("$client")
+  for ((attempt=0; attempt<100; attempt++)); do
+    mountpoint -q "$target" && return 0
+    kill -0 "$client" 2>/dev/null || return 1
+    sleep .05
   done
-  shift
-  (sleep .1; exec "$vp/voidport" "$@") > "$base/client-${#pids[@]}.log" 2>&1 &
-  pids+=("$!")
-  if [ -n "$post" ]; then
-    read -ra post_command <<< "$post"
-    "${post_command[@]}" &
-    pids+=("$!")
-  fi
+  return 1
 }
 # shellcheck source=/dev/null
 source "$base/mount-loop.sh"

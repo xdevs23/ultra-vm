@@ -1,5 +1,8 @@
+mod client;
+
 use crate::proto::{Mode, Mounted, Source};
 use crate::service_manager::Manager;
+use client::{FileBind, MountClient, Tools};
 use serde::Deserialize;
 use std::ffi::OsString;
 use std::net::{SocketAddr, TcpStream};
@@ -36,29 +39,33 @@ pub fn mount(source: &Source, path: &str, mode: Mode, peer: &str) -> Result<(), 
         ));
     }
     reachable(source.server)?;
+    let client = MountClient::of_this_process(manager)?;
     let unit = unit_for(target)?;
     let _ = systemctl(["stop", unit.as_str()]);
 
-    let voidport = executable("voidport")?;
+    let tools = Tools {
+        voidport: executable("voidport")?,
+        sh: executable("sh")?,
+        mount: executable("mount")?,
+        umount: executable("umount")?,
+    };
     let mut command = manager.systemd_run();
     command
         .arg(format!("--unit={unit}"))
         .arg("--collect")
-        .arg("--property=Restart=always")
-        .arg("--property=RestartSec=2")
         .arg(format!(
             "--setenv=PATH={}",
             std::env::var("PATH").unwrap_or_default()
         ))
         .arg(format!("--description={}", description(path, peer)));
 
-    let mountpoint = match &source.file {
+    let staging = PathBuf::from(format!("{STAGING}{path}"));
+    let (mountpoint, bind) = match &source.file {
         None => {
             std::fs::create_dir_all(target).map_err(|error| format!("{path}: {error}"))?;
-            target.to_path_buf()
+            (target, None)
         }
         Some(file) => {
-            let staging = PathBuf::from(format!("{STAGING}{path}"));
             std::fs::create_dir_all(&staging)
                 .and_then(|()| {
                     if let Some(parent) = target.parent() {
@@ -70,53 +77,41 @@ pub fn mount(source: &Source, path: &str, mode: Mode, peer: &str) -> Result<(), 
                     Ok(())
                 })
                 .map_err(|error| format!("{path}: {error}"))?;
-            command
-                .arg(format!(
-                    "--property=ExecStartPost={} -c 'for _ in $$(seq 60); do \
-                     findmnt -rn --mountpoint \"$$1\" >/dev/null && break; sleep 0.5; done; \
-                     exec mount --bind \"$$1/$$2\" \"$$3\"' bind {} {file} {path}",
-                    executable("sh")?.display(),
-                    staging.display(),
-                ))
-                .arg(format!(
-                    "--property=ExecStopPost=-{} {path}",
-                    executable("umount")?.display()
-                ));
-            staging
+            let bind = FileBind {
+                staging: &staging,
+                file,
+                path,
+            };
+            (staging.as_path(), Some(bind))
         }
     };
-    command.arg(format!(
-        "--property=ExecStartPre=-{} -c 'findmnt -rn --mountpoint \"$$1\" >/dev/null \
-         && exec \"$$0\" umount \"$$1\"' {} {}",
-        executable("sh")?.display(),
-        voidport.display(),
-        mountpoint.display()
-    ));
-    command.arg(&voidport).arg("mount");
+    for property in client.unit_properties(&tools, mountpoint, bind.as_ref()) {
+        command.arg(format!("--property={property}"));
+    }
+    command.arg(&tools.voidport).arg("mount");
     if mode == Mode::Ro {
         command.arg("--read-only");
     }
-    command.arg(&source.url).arg(&mountpoint);
+    command.arg(&source.url).arg(mountpoint);
     let status = command
         .status()
         .map_err(|error| format!("systemd-run: {error}"))?;
     if !status.success() {
-        return Err(format!("systemd-run could not start {unit}"));
+        return Err(format!(
+            "systemd-run could not start {unit}: {}",
+            last_lines(&unit)
+        ));
     }
 
-    let started = Instant::now();
-    while started.elapsed() < APPEAR_WITHIN {
-        if mounted(target) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(250));
+    let appeared = match client {
+        MountClient::Kernel => mounted(target),
+        MountClient::Fuse => appears_within(target, APPEAR_WITHIN),
+    };
+    if appeared {
+        return Ok(());
     }
     let _ = systemctl(["stop", unit.as_str()]);
-    Err(format!(
-        "{path} was not mounted within {} seconds: {}",
-        APPEAR_WITHIN.as_secs(),
-        last_lines(&unit)
-    ))
+    Err(format!("{path} was not mounted: {}", last_lines(&unit)))
 }
 
 pub fn unmount(path: &str, peer: &str) -> Result<(), String> {
@@ -203,6 +198,17 @@ fn reachable(server: SocketAddr) -> Result<(), String> {
                 server.port()
             )
         })
+}
+
+fn appears_within(path: &Path, limit: Duration) -> bool {
+    let started = Instant::now();
+    while !mounted(path) {
+        if started.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    true
 }
 
 fn mounted(path: &Path) -> bool {

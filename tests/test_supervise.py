@@ -3,11 +3,16 @@ import os
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 SUPERVISOR = Path(__file__).resolve().parent.parent / "host" / "supervise.sh"
+VOIDPORT_SOCKET = "keeper-test.sock"
+VOIDPORT_TAG = "voidport-test"
+VOIDPORT_QUEUES = "3"
+VOIDPORT_DAX_WINDOW = str(64 * 1024 * 1024)
 
 
 class SuperviseTests(unittest.TestCase):
@@ -23,6 +28,9 @@ class SuperviseTests(unittest.TestCase):
         self.starts = self.fifo("starts")
         self.vm_may_end = self.fifo("vm-may-end")
         self.render_node = "/dev/dri/renderD128"
+        self.keeper_args = self.base / "keeper-args"
+        self.keeper_pid = self.base / "keeper-pid"
+        self.qemu_saw = self.base / "qemu-saw"
 
     def fifo(self, name):
         path = self.base / name
@@ -59,8 +67,17 @@ read -r _ < {self.never_written}""")
 case "$1" in
   join) echo 1024 ;;
   socket) echo /nonexistent ;;
+  vhost-user-socket) echo /run/voidport/vhost-user.sock ;;
   keep) {keep} ;;
 esac""")
+
+    def voidport_keeper(self, after_binding=None):
+        after_binding = after_binding or f"read -r _ < {self.never_written}"
+        return self.stand_in("voidport-keeper", f"""
+printf '%s\\n' "$PWD" "$@" > {self.keeper_args}
+echo "$$" > {self.keeper_pid}
+{sys.executable} -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$2"
+{after_binding}""")
 
     def blocking_file_server(self):
         return self.file_server(keep=f"read -r _ < {self.never_written}")
@@ -69,18 +86,27 @@ esac""")
         return self.stand_in("socket-binder", body)
 
     def supervise(self, hostdo_broker, file_server, host_service="true", gpu_relay=None,
-                  socket_binder=None, stderr=subprocess.DEVNULL):
+                  socket_binder=None, voidport_keeper=None, stderr=subprocess.DEVNULL):
         qemu = self.base / "qemu-system-x86"
         qemu.symlink_to(self.bash)
         runner = self.base / "runner" / "bin"
         runner.mkdir(parents=True)
         microvm = runner / "microvm-run"
-        microvm.write_text(f"#!{self.bash}\nexec {qemu} -c 'read -r _ < {self.vm_may_end}'\n")
+        microvm.write_text(
+            f"#!{self.bash}\n"
+            f"if [ -S {VOIDPORT_SOCKET} ]; then echo bound; else echo unbound; fi > {self.qemu_saw}\n"
+            f"exec {qemu} -c 'read -r _ < {self.vm_may_end}'\n"
+        )
         microvm.chmod(0o755)
         share_broker = self.stand_in("share-broker", f"read -r _ < {self.never_written}")
         script = SUPERVISOR.read_text()
         for placeholder, command in (
             ("@fileServer@", str(file_server)),
+            ("@voidportKeeper@", str(voidport_keeper or self.voidport_keeper())),
+            ("@voidportSocket@", VOIDPORT_SOCKET),
+            ("@voidportTag@", VOIDPORT_TAG),
+            ("@voidportQueues@", VOIDPORT_QUEUES),
+            ("@voidportDaxWindow@", VOIDPORT_DAX_WINDOW),
             ("@setpriv@", "setpriv"),
             ("@hostdoBroker@", str(hostdo_broker)),
             ("@shareBroker@", str(share_broker)),
@@ -226,6 +252,76 @@ read -r _ < {self.never_written}""")
             vm_may_end.write(b"\n")
             self.assertEqual(supervisor.wait(), 0)
 
+
+    def test_the_voidport_keeper_binds_its_socket_before_the_vm_starts(self):
+        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server())
+        with open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
+            vm_may_end.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+        self.assertEqual(self.qemu_saw.read_text(), "bound\n")
+        self.assertEqual(self.keeper_args.read_text().splitlines(), [
+            str(self.vm),
+            "--vm", VOIDPORT_SOCKET,
+            "--server", "/run/voidport/vhost-user.sock",
+            "--tag", VOIDPORT_TAG,
+            "--queues", VOIDPORT_QUEUES,
+            "--dax-window", VOIDPORT_DAX_WINDOW,
+        ])
+
+    def test_the_voidport_keeper_ends_with_the_vm(self):
+        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server())
+        with open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
+            vm_may_end.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+        keeper = int(self.keeper_pid.read_text())
+        self.assertTrue(self.exited(keeper), "the voidport keeper outlived its VM")
+
+    def test_a_voidport_keeper_that_binds_no_socket_stops_the_launch_before_the_vm(self):
+        keeper = self.stand_in("voidport-keeper", "echo keeper-failure >&2\nexit 1")
+        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server(),
+                                    voidport_keeper=keeper, stderr=subprocess.PIPE)
+        self.assertEqual(supervisor.wait(), 1)
+        reported = supervisor.stderr.read()
+        self.assertIn(b"the voidport keeper did not come up", reported)
+        self.assertIn(b"keeper-failure", reported)
+        self.assertFalse(self.qemu_saw.exists())
+        self.assertTrue(self.vm.exists())
+
+    def test_a_voidport_keeper_that_ends_while_the_vm_runs_is_not_started_again(self):
+        keeper = self.voidport_keeper(after_binding=f"""
+echo started > {self.starts}
+echo keeper-failure >&2
+exit 1""")
+        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server(),
+                                    voidport_keeper=keeper, stderr=subprocess.PIPE)
+        with open(self.starts, "r+b", buffering=0) as starts, \
+                open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
+            self.assertEqual(starts.readline(), b"started\n")
+            reported = next(line for line in supervisor.stderr if b"voidport keeper" in line)
+            self.assertIn(b"the voidport keeper exited with status 1", reported)
+            self.assertEqual(supervisor.stderr.readline(), b"keeper-failure\n")
+            vm_may_end.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+            ready, _, _ = select.select([starts], [], [], 0)
+            self.assertEqual(ready, [], "the voidport keeper was started again")
+
+    def test_a_voidport_keeper_that_ends_cleanly_reports_no_failure(self):
+        keeper = self.voidport_keeper(after_binding=f"""
+echo started > {self.starts}
+echo keeper-disconnected >&2
+exit 0""")
+        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server(),
+                                    voidport_keeper=keeper, stderr=subprocess.PIPE)
+        with open(self.starts, "r+b", buffering=0) as starts, \
+                open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
+            self.assertEqual(starts.readline(), b"started\n")
+            self.assertTrue(self.exited(int(self.keeper_pid.read_text())),
+                            "the voidport keeper did not end")
+            vm_may_end.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+        reported = supervisor.stderr.read()
+        self.assertNotIn(b"voidport keeper", reported)
+        self.assertNotIn(b"keeper-disconnected", reported)
 
 if __name__ == "__main__":
     unittest.main()

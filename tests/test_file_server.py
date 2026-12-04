@@ -151,6 +151,18 @@ class FileServerTests(unittest.TestCase):
             if listener["transport"] == "vsock"
         ]
 
+    def vhost_user_endpoints(self):
+        return [
+            listener["endpoint"]
+            for listener in self.ctl("info")["result"]["listeners"]
+            if listener["transport"] == "vhost-user"
+        ]
+
+    def vhost_user_socket(self):
+        result = self.tool_run("vhost-user-socket")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
     def end_server(self):
         exited = os.pidfd_open(self.server_pid())
         try:
@@ -253,9 +265,14 @@ class FileServerTests(unittest.TestCase):
         port = int(result.stdout.strip())
         self.assertTrue(self.server_running())
         self.assertEqual(self.namespaces(), [vm["namespace"]])
-        listeners = self.ctl("info")["result"]["listeners"]
-        self.assertEqual([entry["transport"] for entry in listeners], ["vsock"])
-        self.assertTrue(listeners[0]["endpoint"].endswith(f":{port}"))
+        self.assertEqual(self.vsock_ports(), [str(port)])
+        vhost_user = self.vhost_user_socket()
+        self.assertEqual(self.vhost_user_endpoints(), [vhost_user])
+        self.assertTrue(Path(vhost_user).is_socket())
+        self.assertEqual(
+            sorted(entry["transport"] for entry in self.ctl("info")["result"]["listeners"]),
+            ["vhost-user", "vsock"],
+        )
         shown = subprocess.run(
             [str(self.ctl_binary), "--socket", str(self.server_dir / "control.sock"),
              "namespace", "show", vm["namespace"]],
@@ -271,6 +288,7 @@ class FileServerTests(unittest.TestCase):
         pid = self.server_pid()
         self.assertEqual(self.join(second).stdout.strip(), port)
         self.assertEqual(self.server_pid(), pid)
+        self.assertEqual(self.vhost_user_endpoints(), [self.vhost_user_socket()])
         self.assertEqual(self.namespaces(), sorted([first["namespace"], second["namespace"]]))
 
     def test_the_last_vm_to_leave_stops_the_server(self):
@@ -391,6 +409,17 @@ class FileServerTests(unittest.TestCase):
         self.assertEqual(keeper.stdout.readline().strip(), port)
         self.assertEqual(self.shared_paths(vm), sorted([str(added), str(self.shared)]))
         self.assertEqual(self.vsock_ports(), [port])
+        self.assertEqual(self.vhost_user_endpoints(), [self.vhost_user_socket()])
+
+    def test_a_keeper_serves_a_removed_vhost_user_listener_again(self):
+        vm = self.new_vm()
+        port = self.join(vm).stdout.strip()
+        removed = self.ctl("listener", "remove", self.vhost_user_socket())
+        self.assertEqual(removed["status"], "ok", removed)
+        self.assertEqual(self.vhost_user_endpoints(), [])
+        keeper = self.keep(vm, port)
+        self.assertEqual(keeper.stdout.readline().strip(), port)
+        self.assertEqual(self.vhost_user_endpoints(), [self.vhost_user_socket()])
 
     def test_a_join_after_the_server_ended_keeps_the_shares_of_a_running_vm(self):
         running = self.new_vm()
@@ -413,6 +442,7 @@ class FileServerTests(unittest.TestCase):
         self.assertEqual(keeper.stdout.readline().strip(), port)
         self.assertEqual(self.shared_paths(vm), [str(self.shared)])
         self.assertEqual(self.vsock_ports(), [port])
+        self.assertEqual(self.vhost_user_endpoints(), [self.vhost_user_socket()])
 
     def test_the_last_vm_to_leave_after_the_server_ended_leaves_nothing_behind(self):
         vm = self.new_vm()

@@ -40,8 +40,7 @@ class VmMountTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(result.returncode, 0)
 
-    @unittest.skipUnless(os.environ.get("VOIDPORT_TEST_BIN"), "set VOIDPORT_TEST_BIN for FUSE integration")
-    def test_real_mount_order_and_permissions(self):
+    def write_mount_loop(self):
         text = (ROOT / "guest/module.nix").read_text()
         text = text.split("voidportMountScript = ", 1)[1]
         loop = text.split("    _n=0\n", 1)[1].split(
@@ -49,10 +48,9 @@ class VmMountTests(unittest.TestCase):
         )[0] + '    done < "$TEST_TABLE"\n'
         replacements = {
             "${pkgs.util-linux}/bin/mountpoint": "mountpoint",
-            "${pkgs.systemd}/bin/systemd-run": "start_mount",
+            "${pkgs.util-linux}/bin/mount": "mount",
             "${pkgs.util-linux}/bin/umount": "umount",
             "${voidport}/bin/voidport": "voidport",
-            "${bindFileShareScript}": "bind_file",
             "${fileShareStaging}": str(self.directory / "staging"),
             "''${": "${",
         }
@@ -61,6 +59,54 @@ class VmMountTests(unittest.TestCase):
         (self.directory / "mount-loop.sh").write_text(
             'mount_shares() {\nlocal url="$1"\n_n=0\n' + loop + "}\n"
         )
+
+    def run_file_share_launch(self, shared_file, staging_mounted_before):
+        self.write_mount_loop()
+        guest = self.directory / "guest" / "settings"
+        staging = self.directory / "staging" / "launch-0"
+        (self.directory / "table").write_text(f"/shared/{shared_file} {guest} direct file rw\n")
+        script = f"""
+set -u
+voidport() {{
+  mount -t tmpfs voidport "${{!#}}"
+  echo served > "${{!#}}/settings"
+}}
+TEST_TABLE={self.directory / "table"}
+if {"true" if staging_mounted_before else "false"}; then
+  mkdir -p {staging}
+  mount -t tmpfs aborted-launch {staging}
+fi
+source {self.directory / "mount-loop.sh"}
+(set -e; mount_shares voidport+virtio://test/@vm)
+echo "status=$?"
+echo "staging mounts=$(awk -v at={staging} '$5 == at' /proc/self/mountinfo | wc -l)"
+echo "guest=$(cat {guest})"
+"""
+        result = subprocess.run(
+            ["unshare", "-Urm", "bash", "-c", script],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def test_a_launch_mounts_a_file_share_over_a_staging_mount_left_by_an_aborted_launch(self):
+        result = self.run_file_share_launch("settings", staging_mounted_before=True)
+        self.assertEqual(
+            result.stdout.splitlines(), ["status=0", "staging mounts=1", "guest=served"],
+            result.stderr,
+        )
+
+    def test_a_file_share_whose_bind_fails_leaves_no_staging_mount(self):
+        result = self.run_file_share_launch("missing", staging_mounted_before=False)
+        self.assertEqual(
+            result.stdout.splitlines(), ["status=1", "staging mounts=0", "guest="],
+            result.stderr,
+        )
+        self.assertIn("could not bind /shared/missing", result.stderr)
+
+    @unittest.skipUnless(os.environ.get("VOIDPORT_TEST_BIN"), "set VOIDPORT_TEST_BIN for FUSE integration")
+    def test_real_mount_order_and_permissions(self):
+        self.write_mount_loop()
         launcher = (ROOT / "host/launcher.sh").read_text()
         add_rule = "add_rule() {" + launcher.split("add_rule() {", 1)[1].split("\n", 1)[0] + "\n"
         rules = launcher.split('declare -A _graft_modes=()', 1)[1].split(

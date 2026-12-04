@@ -93,6 +93,10 @@ cleanup() {
     echo "$PROG: last GPU relay log lines:" >&2
     tail -20 "$VM_DIR/gpu-relay.log" >&2 || true
   fi
+  if [ -s "$VM_DIR/voidport-keeper.log" ]; then
+    echo "$PROG: last voidport keeper log lines:" >&2
+    tail -20 "$VM_DIR/voidport-keeper.log" >&2 || true
+  fi
   if [ -s "$VM_DIR/supervise.log" ]; then
     echo "$PROG: last supervisor log lines:" >&2
     tail -20 "$VM_DIR/supervise.log" >&2 || true
@@ -401,7 +405,7 @@ for _af in "${AUX_FOLDERS[@]}"; do
   add_rule "$_af_mode" "$_af_src" "$_af_src"
 done
 
-DIRECT_IO="${ISOLATED_VM_DIRECT_IO:-all}"
+DIRECT_IO="${ISOLATED_VM_DIRECT_IO:-none}"
 case "$DIRECT_IO" in
   bulk|all|none) ;;
   *)
@@ -571,9 +575,9 @@ QEMU_ARGS="$VM_DIR/qemu-args"
 {
   printf -- '-m\n%sM\n' "$MEM"
   printf -- '-smp\n%s\n' "$VCPU"
+  printf -- '-object\nmemory-backend-memfd,id=ram,size=%sM,share=on\n' "$MEM"
+  printf -- '-machine\nmemory-backend=ram\n'
   if [ -n "$GPU_NODE" ]; then
-    printf -- '-object\nmemory-backend-memfd,id=ram,size=%sM,share=on\n' "$MEM"
-    printf -- '-machine\nmemory-backend=ram\n'
     printf -- '-readconfig\n%s\n' "@gpuDeviceConfig@"
   fi
   if [ "$BALLOON" = "true" ]; then
@@ -582,6 +586,8 @@ QEMU_ARGS="$VM_DIR/qemu-args"
   printf -- '-fsdev\nlocal,id=ivmfs0,path=%s,security_model=none,readonly=on\n' "$DATA_DIR"
   printf -- '-device\nvirtio-9p-pci,fsdev=ivmfs0,mount_tag=ivm-runtime\n'
   printf -- '-device\nvhost-vsock-pci,guest-cid=%s\n' "$VSOCK_CID"
+  printf -- '-chardev\nsocket,id=voidport,path=@voidportSocket@\n'
+  printf -- '-device\nvhost-user-test-device-pci,chardev=voidport,virtio-id=@voidportVirtioId@,config_size=@voidportConfigSize@,num_vqs=@voidportNumVqs@,vq_size=@voidportVqSize@\n'
 } > "$QEMU_ARGS"
 
 if [ -n "${ISOLATED_VM_STORE_RW_GB-}" ]; then
@@ -733,9 +739,9 @@ if [ -n "$SSH_UP" ]; then
     echo "$PROG: ERROR: the guest never mounted $PROJECT." >&2
     echo "  --- file server ---" >&2
     @fileServer@ log 15 >&2
-    echo "  --- guest mount units ---" >&2
+    echo "  --- guest mount service and kernel log ---" >&2
     ssh "${SSH_BASE[@]}" -o ConnectTimeout=4 "root@$SSH_HOST" \
-      'journalctl -u "isolated-vm-mount-*" -u isolated-vm-voidport --no-pager -n 25' >&2 2>/dev/null \
+      'journalctl -u isolated-vm-voidport --no-pager -n 25; journalctl -k --grep voidport --no-pager -n 10 || true' >&2 2>/dev/null \
       || echo "  (could not reach the guest to read them)" >&2
     exit 1
   fi

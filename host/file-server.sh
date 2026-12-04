@@ -6,6 +6,7 @@ SERVERS_DIR="$RUN_BASE/voidport"
 SERVER_DIR="$SERVERS_DIR/@voidportVersion@"
 STATE_FILE="$SERVER_DIR/state.toml"
 CONTROL_SOCK="$SERVER_DIR/control.sock"
+VHOST_USER_SOCK="$SERVER_DIR/vhost-user.sock"
 LOG_FILE="$SERVER_DIR/voidport.log"
 PID_FILE="$SERVER_DIR/voidportd.pid"
 LOCK_FILE="$SERVER_DIR/lock"
@@ -221,6 +222,22 @@ serve_on_vsock() {
   fail "no free vsock port between $PORT_FIRST and $PORT_LAST for the file server"
 }
 
+serves_vhost_user() {
+  local info
+  info="$(ctl --json info)" || fail "the file server does not say where it listens"
+  jq -e --arg path "$VHOST_USER_SOCK" '
+    any(.result.listeners[];
+      .transport == "vhost-user" and .endpoint == $path)' <<< "$info" >/dev/null
+}
+
+serve_on_vhost_user() {
+  local reply
+  serves_vhost_user && return 0
+  reply="$(ctl --json listener add --vhost-user "$VHOST_USER_SOCK" 2>&1 || true)"
+  [ "$(jq -r '.status // empty' <<< "$reply")" = ok ] \
+    || fail "could not add the vhost-user listener: $reply"
+}
+
 compose_namespace() {
   local namespace="$1" rules="$2" mode path target
   ctl namespace delete "$namespace" >/dev/null 2>&1 || true
@@ -268,6 +285,7 @@ join() {
   server_up || start_server
   sweep_dead
   port="$(serve_on_vsock)"
+  serve_on_vhost_user
   compose_namespace "$JOINING" "$rules" || fail "could not compose the namespace $JOINING"
   JOINED=1
   echo "$port"
@@ -295,6 +313,7 @@ restore() {
     [ "$(jq -r '.status // empty' <<< "$reply")" = ok ] \
       || fail "could not serve vsock port $port again: $reply"
   fi
+  serve_on_vhost_user
   if ! has_namespace "$namespace"; then
     echo "isolated-vm-file-server: the file server lost $namespace." \
       "It gets the shares of its launch back, without the rules added since." >&2
@@ -358,11 +377,12 @@ case "${1-}" in
   sweep-server) sweep_server ;;
   root-tool) root_tool ;;
   socket) echo "$CONTROL_SOCK" ;;
+  vhost-user-socket) echo "$VHOST_USER_SOCK" ;;
   log) tail -n "${2:-15}" "$LOG_FILE" 2>/dev/null || true ;;
   ctl)
     shift
     ctl "$@"
     ;;
   tui) exec @voidportd@ --tui --control-socket "$CONTROL_SOCK" ;;
-  *) fail "usage: isolated-vm-file-server name|join|keep|leave|sweep|sweep-server|socket|log|ctl|tui" ;;
+  *) fail "usage: isolated-vm-file-server name|join|keep|leave|sweep|sweep-server|socket|vhost-user-socket|log|ctl|tui" ;;
 esac

@@ -11,7 +11,7 @@
     };
 
     voidport = {
-      url = "github:xdevs23/voidport/v2.0.0-beta6";
+      url = "github:xdevs23/voidport/v2.0.0-beta7";
       inputs.nixpkgs.follows = "nixpkgs-guest";
     };
 
@@ -41,6 +41,17 @@
       lib = nixpkgs.lib;
       systems = [ "x86_64-linux" ];
 
+      voidportVirtio = rec {
+        socket = "voidport.sock";
+        tag = "voidport-0";
+        queues = 2;
+        numVqs = queues + 1;
+        vqSize = 128;
+        virtioId = 26;
+        configSize = 40;
+        daxWindow = 256 * 1024 * 1024;
+      };
+
       outputsFor =
         system:
         let
@@ -52,6 +63,7 @@
               "voidportd"
               "voidport"
               "voidport-ctl"
+              "voidport-keeper"
             ];
             postInstall = ''
               ln -s voidport "$out/bin/mount.voidport"
@@ -119,6 +131,11 @@
             ];
             substitutions = {
               "@fileServer@" = fileServerTool;
+              "@voidportKeeper@" = "${voidportPackage}/bin/voidport-keeper";
+              "@voidportSocket@" = voidportVirtio.socket;
+              "@voidportTag@" = voidportVirtio.tag;
+              "@voidportQueues@" = toString voidportVirtio.queues;
+              "@voidportDaxWindow@" = toString voidportVirtio.daxWindow;
               "@setpriv@" = lib.getExe' pkgs.util-linux "setpriv";
               "@hostService@" = lib.getExe' crates.service "isolated-vm-host-service";
               "@hostdoBroker@" = lib.getExe' crates.hostdo "hostdo-broker";
@@ -139,9 +156,14 @@
               specialArgs = self.nixosModules.foundrixSpecialArgs // specialArgs // { inherit ftlproxy; };
               modules = [
                 microvm.nixosModules.microvm
-                ./guest/module.nix
+                self.nixosModules.guest
                 ./guest/gpu.nix
-                { isolatedVm.voidport = voidportPackage; }
+                {
+                  isolatedVm = {
+                    voidport = voidportPackage;
+                    voidportTag = voidportVirtio.tag;
+                  };
+                }
               ]
               ++ guestModules;
             }).config.microvm.declaredRunner;
@@ -231,6 +253,11 @@
                     "@auxPort@" = "${./host/auxiliary-port.py}";
                     "@gpuDeviceConfig@" = "${ftlproxyPackages.lib.transportDeviceConfig gpuSocket}";
                     "@relayLauncher@" = relayLauncher;
+                    "@voidportSocket@" = voidportVirtio.socket;
+                    "@voidportVirtioId@" = toString voidportVirtio.virtioId;
+                    "@voidportConfigSize@" = toString voidportVirtio.configSize;
+                    "@voidportNumVqs@" = toString voidportVirtio.numVqs;
+                    "@voidportVqSize@" = toString voidportVirtio.vqSize;
                   };
                 };
 
@@ -291,7 +318,12 @@
 
       packages = lib.mapAttrs (_: built: built.packages) perSystem;
 
-      nixosModules.guest = ./guest/module.nix;
+      nixosModules.guest = {
+        imports = [
+          voidport.nixosModules.guest
+          ./guest/module.nix
+        ];
+      };
 
       formatter = lib.genAttrs systems (system: nixpkgs.legacyPackages.${system}.nixfmt);
     };

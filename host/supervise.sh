@@ -21,12 +21,14 @@ SHARE_PID=""
 QEMU_PID=""
 SERVICE_PID=""
 KEEPER_PID=""
+VOIDPORT_KEEPER_PID=""
 GPU_RELAY_PID=""
 NAMESPACE_JOINED=""
 
 reap() {
   [ -n "$SERVICE_PID" ] && kill "$SERVICE_PID" 2>/dev/null || true
   [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
+  [ -n "$VOIDPORT_KEEPER_PID" ] && kill "$VOIDPORT_KEEPER_PID" 2>/dev/null || true
   [ -n "$HOSTDO_PID" ] && kill "$HOSTDO_PID" 2>/dev/null || true
   [ -n "$SHARE_PID" ] && kill "$SHARE_PID" 2>/dev/null || true
   [ -n "$KEEPER_PID" ] && kill "$KEEPER_PID" 2>/dev/null || true
@@ -76,6 +78,18 @@ start_file_server_keeper() {
   KEEPER_PID=$!
 }
 start_file_server_keeper
+
+@setpriv@ --pdeathsig=TERM @voidportKeeper@ \
+  --vm @voidportSocket@ --server "$(@fileServer@ vhost-user-socket)" \
+  --tag @voidportTag@ --queues @voidportQueues@ --dax-window @voidportDaxWindow@ \
+  >>"$VM_DIR/voidport-keeper.log" 2>&1 &
+VOIDPORT_KEEPER_PID=$!
+for _ in $(seq 1 100); do
+  [ -S "$VM_DIR/@voidportSocket@" ] && break
+  kill -0 "$VOIDPORT_KEEPER_PID" 2>/dev/null || break
+  sleep 0.1
+done
+[ -S "$VM_DIR/@voidportSocket@" ] || exit_not_up "voidport keeper" "$VM_DIR/voidport-keeper.log"
 
 start_hostdo_broker() {
   @setpriv@ --pdeathsig=TERM @hostdoBroker@ \
@@ -182,7 +196,7 @@ while :; do
   STATUS=0
   wait -n -p ENDED "$QEMU_PID" ${HOSTDO_PID:+"$HOSTDO_PID"} ${SHARE_PID:+"$SHARE_PID"} \
     ${SERVICE_PID:+"$SERVICE_PID"} ${KEEPER_PID:+"$KEEPER_PID"} \
-    ${GPU_RELAY_PID:+"$GPU_RELAY_PID"} || STATUS=$?
+    ${VOIDPORT_KEEPER_PID:+"$VOIDPORT_KEEPER_PID"} ${GPU_RELAY_PID:+"$GPU_RELAY_PID"} || STATUS=$?
   case "${ENDED:-}" in
     "") exit "$STATUS" ;;
     "$QEMU_PID") exit "$STATUS" ;;
@@ -202,6 +216,13 @@ while :; do
     "$KEEPER_PID")
       KEEPER_PID=""
       start_again "file server keeper" "$STATUS" start_file_server_keeper
+      ;;
+    "$VOIDPORT_KEEPER_PID")
+      VOIDPORT_KEEPER_PID=""
+      if [ "$STATUS" -ne 0 ]; then
+        echo "supervise: the voidport keeper exited with status $STATUS; the VM reaches its shares again at its next launch" >&2
+        tail -10 "$VM_DIR/voidport-keeper.log" >&2 2>/dev/null || true
+      fi
       ;;
     "$GPU_RELAY_PID")
       GPU_RELAY_PID=""

@@ -15,6 +15,7 @@ let
   stack = import ../crates { inherit pkgs voidport; };
 
   runtimeTag = "ivm-runtime";
+  deviceTag = cfg.voidportTag;
   runtimeDir = cfg.runtimeDir;
 
   reportDir = "/run/isolated-vm";
@@ -165,26 +166,27 @@ let
 
     ${loadEnv}
 
-    : "''${ISOLATED_VM_VSOCK_PORT:?the bootstrap env did not carry a vsock port}"
     : "''${ISOLATED_VM_NAMESPACE:?the bootstrap env did not carry a namespace}"
-    url="voidport+vsock://2:''${ISOLATED_VM_VSOCK_PORT}/@''${ISOLATED_VM_NAMESPACE}"
+    url="voidport+virtio://${deviceTag}/@''${ISOLATED_VM_NAMESPACE}"
 
     if [ ! -r ${runtimeDir}/voidport-mounts ]; then
       echo "isolated-vm: no mount table on the bootstrap share" >&2
       exit 1
     fi
 
+    ${pkgs.systemd}/bin/udevadm settle --timeout=30 \
+      || echo "isolated-vm: udev did not settle within 30 seconds" >&2
+    if ! compgen -G "/sys/bus/virtio/drivers/voidport/virtio*" >/dev/null; then
+      echo "isolated-vm: udev settled, but no virtio device is bound to the voidport module;" \
+        "the host did not attach the ${deviceTag} device or 60-voidport.rules did not bind it" >&2
+      exit 1
+    fi
+
+    _view_opts="--read-only"
+    [ "''${ISOLATED_VM_DIRECT_IO:-none}" != "none" ] && _view_opts="$_view_opts --direct-io"
     mkdir -p /run/isolated-vm-ns
     if ! ${pkgs.util-linux}/bin/mountpoint -q /run/isolated-vm-ns; then
-      ${pkgs.systemd}/bin/systemd-run \
-        --unit="isolated-vm-namespace" \
-        --collect \
-        --property=Restart=always \
-        --property=RestartSec=2 \
-        --property="ExecStartPre=-${voidport}/bin/voidport umount /run/isolated-vm-ns" \
-        --description="isolated-vm namespace view" \
-        ${voidport}/bin/voidport mount --read-only --direct-io \
-          "$url" /run/isolated-vm-ns
+      ${voidport}/bin/voidport mount $_view_opts "$url" /run/isolated-vm-ns
     fi
 
     _n=0
@@ -196,53 +198,28 @@ let
       _opts=""
       [ "$_caching" = "direct" ] && _opts="--direct-io"
       [ "$_mode" = "ro" ] && _opts="$_opts --read-only"
-      _target="$_mountpoint"
-      _source="$_subpath"
-      _properties=()
       if [ "$_type" = file ]; then
         _target="${fileShareStaging}/launch-$_n"
-        _source="$(dirname "$_subpath")"
-        mkdir -p "$(dirname "$_mountpoint")"
+        mkdir -p "$_target" "$(dirname "$_mountpoint")"
         [ -e "$_mountpoint" ] || : > "$_mountpoint"
-        _properties+=(
-          "--property=ExecStartPost=${bindFileShareScript} $_target $(basename "$_subpath") $_mountpoint"
-          "--property=ExecStopPost=-${pkgs.util-linux}/bin/umount $_mountpoint"
-        )
-      fi
-      mkdir -p "$_target"
-      ${pkgs.systemd}/bin/systemd-run \
-        --unit="isolated-vm-mount-$_n" \
-        --collect \
-        --property=Restart=always \
-        --property=RestartSec=2 \
-        --property="ExecStartPre=-${voidport}/bin/voidport umount $_target" \
-        "''${_properties[@]}" \
-        --description="isolated-vm share $_subpath at $_mountpoint" \
-        ${voidport}/bin/voidport mount $_opts \
-          "$url$_source" "$_target"
-      _up=""
-      for _ in $(seq 1 60); do
-        if ${pkgs.util-linux}/bin/mountpoint -q "$_mountpoint"; then _up=1; break; fi
-        sleep 0.5
-      done
-      if [ -z "$_up" ]; then
-        echo "isolated-vm: $_mountpoint never appeared" >&2
-        exit 1
+        if ${pkgs.util-linux}/bin/mountpoint -q "$_target"; then
+          ${pkgs.util-linux}/bin/umount -l "$_target"
+        fi
+        ${voidport}/bin/voidport mount $_opts "$url$(dirname "$_subpath")" "$_target"
+        if ! ${pkgs.util-linux}/bin/mount --bind "$_target/$(basename "$_subpath")" "$_mountpoint"; then
+          ${pkgs.util-linux}/bin/umount -l "$_target" || true
+          echo "isolated-vm: could not bind $_subpath onto $_mountpoint" >&2
+          exit 1
+        fi
+      else
+        mkdir -p "$_mountpoint"
+        ${voidport}/bin/voidport mount $_opts "$url$_subpath" "$_mountpoint"
       fi
       _n=$((_n + 1))
     done < ${runtimeDir}/voidport-mounts
   '';
 
   fileShareStaging = "/run/isolated-vm-file-shares";
-
-  bindFileShareScript = pkgs.writeShellScript "isolated-vm-bind-file-share" ''
-    set -eu
-    for _ in $(seq 1 60); do
-      ${pkgs.util-linux}/bin/mountpoint -q "$1" && break
-      sleep 0.5
-    done
-    exec ${pkgs.util-linux}/bin/mount --bind "$1/$2" "$3"
-  '';
 
   reconcileScript = pkgs.writeShellScript "isolated-vm-reconcile" ''
     set -u
@@ -251,10 +228,11 @@ let
 
     : "''${ISOLATED_VM_VSOCK_PORT:?the bootstrap env did not carry a vsock port}"
     : "''${ISOLATED_VM_NAMESPACE:?the bootstrap env did not carry a namespace}"
-    url="voidport+vsock://2:''${ISOLATED_VM_VSOCK_PORT}/@''${ISOLATED_VM_NAMESPACE}"
+    subscribe_url="voidport+vsock://2:''${ISOLATED_VM_VSOCK_PORT}/@''${ISOLATED_VM_NAMESPACE}"
+    mount_url="voidport+virtio://${deviceTag}/@''${ISOLATED_VM_NAMESPACE}"
 
-    _dio="--direct-io"
-    [ "''${ISOLATED_VM_DIRECT_IO:-all}" = "none" ] && _dio=""
+    _dio=""
+    [ "''${ISOLATED_VM_DIRECT_IO:-none}" != "none" ] && _dio="--direct-io"
 
     _declared() {
       while read -r _sub _ _; do
@@ -306,11 +284,13 @@ let
       ${pkgs.systemd}/bin/systemd-run \
         --unit="$(_unit_for "$_p")" \
         --collect \
-        --property=Restart=always \
-        --property=RestartSec=2 \
+        --property=Type=oneshot \
+        --property=RemainAfterExit=yes \
+        --property=TimeoutStartSec=30 \
         --property="ExecStartPre=-${voidport}/bin/voidport umount $_p" \
+        --property="ExecStopPost=-${pkgs.util-linux}/bin/umount -l $_p" \
         --description="isolated-vm runtime share $_p" \
-        ${voidport}/bin/voidport mount $_ro $_dio "$url$_p" "$_p" \
+        ${voidport}/bin/voidport mount $_ro $_dio "$mount_url$_p" "$_p" \
         >/dev/null 2>&1 \
         || echo "isolated-vm: could not mount runtime share $_p" >&2
     }
@@ -328,21 +308,27 @@ let
       ${pkgs.systemd}/bin/systemd-run \
         --unit="$(_unit_for "$1")" \
         --collect \
-        --property=Restart=always \
-        --property=RestartSec=2 \
+        --property=Type=oneshot \
+        --property=RemainAfterExit=yes \
+        --property=TimeoutStartSec=30 \
         --property="ExecStartPre=-${voidport}/bin/voidport umount $_stage" \
-        --property="ExecStartPost=${bindFileShareScript} $_stage $(basename "$1") $1" \
-        --property="ExecStopPost=-${pkgs.util-linux}/bin/umount $1" \
+        --property="ExecStartPost=${pkgs.util-linux}/bin/mount --bind $_stage/$(basename "$1") $1" \
+        --property="ExecStopPost=-${pkgs.util-linux}/bin/umount -l $1" \
+        --property="ExecStopPost=-${pkgs.util-linux}/bin/umount -l $_stage" \
         --description="isolated-vm runtime share $1" \
         ${voidport}/bin/voidport mount $_ro $_dio \
-          "$url$(dirname "$1")" "$_stage" \
+          "$mount_url$(dirname "$1")" "$_stage" \
         >/dev/null 2>&1 \
         || echo "isolated-vm: could not mount runtime share $1" >&2
     }
 
     _umount() {
       ${pkgs.systemd}/bin/systemctl stop "$(_unit_for "$1")" >/dev/null 2>&1 || true
-      ${voidport}/bin/voidport umount "$1" >/dev/null 2>&1 || true
+      for _mounted in "$1" "${fileShareStaging}$1"; do
+        if ${pkgs.util-linux}/bin/mountpoint -q "$_mounted"; then
+          ${pkgs.util-linux}/bin/umount -l "$_mounted" || true
+        fi
+      done
       rmdir "$1" 2>/dev/null || true
       if [ -f "$1" ] && [ ! -s "$1" ] \
         && ! ${pkgs.util-linux}/bin/mountpoint -q "$1"; then
@@ -351,7 +337,7 @@ let
       rmdir "${fileShareStaging}$1" 2>/dev/null || true
     }
 
-    ${voidport}/bin/voidport subscribe "$url" | while IFS= read -r _line; do
+    ${voidport}/bin/voidport subscribe "$subscribe_url" | while IFS= read -r _line; do
       _event=$(printf '%s' "$_line" | ${pkgs.jq}/bin/jq -r '.event // empty' 2>/dev/null)
       case "$_event" in
         snapshot)
@@ -451,6 +437,12 @@ in
       description = "voidport build whose client mounts the namespace of the VM.";
     };
 
+    voidportTag = lib.mkOption {
+      type = lib.types.str;
+      default = "voidport-0";
+      description = "Tag of the virtio device through which the VM mounts its namespace, as the host announces it.";
+    };
+
     runtimeDir = lib.mkOption {
       type = lib.types.str;
       default = "/run/isolated-vm-host";
@@ -497,6 +489,13 @@ in
   config = {
     networking.hostName = lib.mkDefault "isolated-vm";
 
+    boot.kernelPackages = lib.mkDefault pkgs.linuxPackages_latest;
+
+    hardware.voidport = {
+      enable = true;
+      package = voidport;
+    };
+
     microvm = {
       hypervisor = "qemu";
 
@@ -540,7 +539,6 @@ in
         machineOpts = {
           accel = "kvm:tcg";
           acpi = "on";
-          mem-merge = "on";
           pit = "off";
           pic = "off";
           pcie = "on";
@@ -671,7 +669,6 @@ in
       };
       path = [
         voidport
-        pkgs.fuse3
         pkgs.openssh
         pkgs.systemd
         pkgs.util-linux
@@ -708,6 +705,7 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [
         "isolated-vm-setup.service"
+        "systemd-udev-trigger.service"
       ];
       unitConfig.RequiresMountsFor = [ runtimeDir ];
       path = [
@@ -798,8 +796,6 @@ in
       pkgs.git
       pkgs.gnupg
       pkgs.openssh
-      voidport
-      pkgs.fuse3
       pkgs.coreutils
       pkgs.findutils
       pkgs.gnugrep
