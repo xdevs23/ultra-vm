@@ -176,7 +176,8 @@ let
 
     ${pkgs.systemd}/bin/udevadm settle --timeout=30 \
       || echo "isolated-vm: udev did not settle within 30 seconds" >&2
-    if ! compgen -G "/sys/bus/virtio/drivers/voidport/virtio*" >/dev/null; then
+    set -- /sys/bus/virtio/drivers/voidport/virtio*
+    if [ ! -e "$1" ]; then
       echo "isolated-vm: udev settled, but no virtio device is bound to the voidport module;" \
         "the host did not attach the ${deviceTag} device or 60-voidport.rules did not bind it" >&2
       exit 1
