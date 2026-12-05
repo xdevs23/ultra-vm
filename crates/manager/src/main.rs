@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{DirBuilder, Permissions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -66,6 +66,32 @@ fn sweep_file_server() {
         .status();
 }
 
+fn remove_vm_dir(vm_dir: &Path) -> std::io::Result<()> {
+    grant_owner_removal(vm_dir)?;
+    std::fs::remove_dir_all(vm_dir)
+}
+
+fn grant_owner_removal(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    let owner_access = if metadata.is_dir() {
+        0o700
+    } else if metadata.is_file() {
+        0o600
+    } else {
+        return Ok(());
+    };
+    let mode = metadata.permissions().mode();
+    if mode & owner_access != owner_access {
+        std::fs::set_permissions(path, Permissions::from_mode(mode | owner_access))?;
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            grant_owner_removal(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn scan_registry() -> Vec<RegistryEntry> {
     let dir = vm_registry::directory();
     let mut out = Vec::new();
@@ -87,10 +113,13 @@ fn scan_registry() -> Vec<RegistryEntry> {
         if pid_alive(reg.pid) {
             out.push(reg);
         } else {
-            let _ = std::fs::remove_file(&path);
             let vm_dir = Path::new(&reg.vm_dir);
-            if vm_dir.parent() == Some(dir.as_path()) {
-                let _ = std::fs::remove_dir_all(vm_dir);
+            let vm_dir_gone = vm_dir.parent() != Some(dir.as_path())
+                || remove_vm_dir(vm_dir).is_ok()
+                || std::fs::symlink_metadata(vm_dir)
+                    .is_err_and(|e| e.kind() == ErrorKind::NotFound);
+            if vm_dir_gone {
+                let _ = std::fs::remove_file(&path);
             }
             swept_any = true;
         }
@@ -573,5 +602,98 @@ fn main() {
             );
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path = std::env::temp_dir()
+                .join(format!("isolated-vm-manager-{name}-{}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if grant_owner_removal(&self.0).is_ok() {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    fn lock(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn locked_vm_dir(scratch: &Scratch) -> (PathBuf, [PathBuf; 2]) {
+        let vm_dir = scratch.0.join("vm");
+        let package = vm_dir.join("nix-store").join("abc-pkg");
+        let sub = package.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("data"), "built in the guest").unwrap();
+        lock(&sub.join("data"), 0o444);
+        lock(&sub, 0o000);
+        lock(&package, 0o555);
+        (vm_dir, [package, sub])
+    }
+
+    #[test]
+    fn a_vm_dir_with_read_only_and_unreadable_directories_is_removed() {
+        let scratch = Scratch::new("locked");
+        let (vm_dir, _) = locked_vm_dir(&scratch);
+        remove_vm_dir(&vm_dir).unwrap();
+        assert!(std::fs::symlink_metadata(&vm_dir).is_err_and(|e| e.kind() == ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn granting_removal_gives_the_owner_full_access_to_every_directory() {
+        let scratch = Scratch::new("granted");
+        let (vm_dir, locked) = locked_vm_dir(&scratch);
+        grant_owner_removal(&vm_dir).unwrap();
+        for directory in &locked {
+            assert_eq!(mode(directory) & 0o700, 0o700, "{}", directory.display());
+        }
+        assert_eq!(mode(&locked[1].join("data")), 0o644);
+    }
+
+    #[test]
+    fn removing_a_vm_dir_leaves_the_targets_of_its_symlinks_alone() {
+        let scratch = Scratch::new("symlinked");
+        let outside_file = scratch.0.join("outside-file");
+        std::fs::write(&outside_file, "host data").unwrap();
+        lock(&outside_file, 0o444);
+        let outside_dir = scratch.0.join("outside-dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("kept"), "host data").unwrap();
+        lock(&outside_dir, 0o555);
+        let store = scratch.0.join("vm").join("nix-store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::os::unix::fs::symlink(&outside_file, store.join("file-link")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, store.join("dir-link")).unwrap();
+
+        remove_vm_dir(&scratch.0.join("vm")).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "host data");
+        assert_eq!(mode(&outside_file), 0o444);
+        assert_eq!(
+            std::fs::read_to_string(outside_dir.join("kept")).unwrap(),
+            "host data"
+        );
+        assert_eq!(mode(&outside_dir), 0o555);
     }
 }

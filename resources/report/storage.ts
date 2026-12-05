@@ -17,7 +17,7 @@ export type Space = (typeof Space)[keyof typeof Space];
 
 const SPACE_NAMES: Record<Space, (volume: Volume) => string> = {
   [Space.Vm]: ({ path }) =>
-    `The disk of this VM (${path}, with the Nix store, /tmp and /root)`,
+    `The disk of this VM (${path}, with /tmp, /root and Docker)`,
   [Space.Image]: () => "The host disk with the disk image of this VM",
   [Space.Project]: ({ path }) =>
     `The host disk with the project share (${path})`,

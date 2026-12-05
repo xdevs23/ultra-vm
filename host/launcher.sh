@@ -101,7 +101,18 @@ cleanup() {
     echo "$PROG: last supervisor log lines:" >&2
     tail -20 "$VM_DIR/supervise.log" >&2 || true
   fi
-  [ -n "$VM_PID" ] && kill -- "-$VM_PID" 2>/dev/null || true
+  if [ -n "$VM_PID" ]; then
+    kill -- "-$VM_PID" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+      kill -0 "$VM_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$VM_PID" 2>/dev/null; then
+      kill -KILL -- "-$VM_PID" 2>/dev/null || true
+    fi
+    wait "$VM_PID" 2>/dev/null || true
+  fi
+  chmod -R u+rwX "$VM_DIR/nix-store" 2>/dev/null || true
   rm -rf "$VM_DIR" 2>/dev/null || true
   [ -n "$REGISTRY_FILE" ] && rm -f "$REGISTRY_FILE" 2>/dev/null || true
 }
@@ -264,16 +275,29 @@ if [ -n "$signing_key" ]; then
   emit_env ISOLATED_VM_GPG_SIGNINGKEY "$signing_key"
 fi
 
+in_nix_store() {
+  case "$1" in
+    /nix/store | /nix/store/*) return 0 ;;
+  esac
+  return 1
+}
+
 SHARES=()
 add_share() {
+  local _ns="${5:-$1}"
   check_path "$1" "graft source"
   check_path "$2" "graft mountpoint"
-  check_path "${5:-$1}" "graft namespace path"
-  SHARES+=("$1|$2|$3|${4:-core}|${5:-$1}")
+  if in_nix_store "$2"; then
+    echo "$PROG: ERROR: cannot mount $1 at $2: /nix/store is reserved for the VM Nix store. Mount outside /nix/store or set a destination outside /nix/store." >&2
+    exit 1
+  fi
+  in_nix_store "$_ns" && _ns="/run/host-store-mounts$_ns"
+  check_path "$_ns" "graft namespace path"
+  SHARES+=("$1|$2|$3|${4:-core}|$_ns")
 }
 
 if [ -n "$TI_ROOT" ] && [ -d "$TI_ROOT" ]; then
-  add_share "$TI_ROOT" /run/host-terminfo ro
+  add_share "$TI_ROOT" /run/host-terminfo ro core /run/host-terminfo
 fi
 
 EXTENSION_RULES=()
@@ -370,7 +394,15 @@ emit_env ISOLATED_VM_NAMESPACE "$NAMESPACE"
 
 RULES_FILE="$VM_DIR/namespace-rules"
 : > "$RULES_FILE"
-add_rule() { printf '%s\t%s\t%s\n' "$1" "$2" "${3-}" >> "$RULES_FILE"; }
+add_rule() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${3-}" "${4-}" >> "$RULES_FILE"; }
+
+mkdir -p "$VM_DIR/nix-store"
+chmod 755 "$VM_DIR/nix-store"
+add_rule rw /nix/store "$VM_DIR/nix-store"
+add_rule ro /nix/store /nix/store "@storePaths@"
+
+cp "@regInfo@/registration" "$DATA_DIR/registration"
+chmod 644 "$DATA_DIR/registration"
 
 declare -A _graft_modes=()
 for _s in "${SHARES[@]}"; do
