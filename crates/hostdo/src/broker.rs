@@ -1,4 +1,5 @@
 use crate::approval::{self, Decision, Inbox, Pending};
+use crate::approval_socket::{self, Awaited, CommandVerdict, ExchangeError, Watch};
 use crate::proto::{self, GuestFrame, HostFrame, Request};
 use crate::tty;
 use nix::errno::Errno;
@@ -24,6 +25,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use vm_channel::frame::{self, ReadError};
+use vm_log::log;
 
 const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -89,6 +91,7 @@ pub struct Config {
     pub cid: u32,
     pub port: u32,
     pub askpass: PathBuf,
+    pub approval_socket: Option<PathBuf>,
 }
 
 pub fn serve<S: Read + Write + AsFd>(
@@ -130,8 +133,25 @@ pub fn serve<S: Read + Write + AsFd>(
         detached: request.detach,
         prompt: None,
     };
-    inbox.publish(&pending)?;
-    match await_decision(inbox, id, socket)? {
+    let decision = match &config.approval_socket {
+        None => {
+            inbox.publish(&pending)?;
+            await_decision(inbox, id, socket)?
+        }
+        Some(server) => match ask_approval_server(server, &pending, socket) {
+            Ok(decision) => decision,
+            Err(error) => {
+                log!("hostdo-broker: {id}: {error}");
+                return frame::write_frame(
+                    socket,
+                    &HostFrame::Failed(format!(
+                        "{error}; command did not run (check that the approval server is running)"
+                    )),
+                );
+            }
+        },
+    };
+    match decision {
         None => return Ok(()),
         Some(Decision::Denied { reason }) => {
             return frame::write_frame(socket, &HostFrame::Denied { reason })
@@ -150,7 +170,7 @@ pub fn serve<S: Read + Write + AsFd>(
     }
 
     let askpass = crate::askpass::Context::new(inbox, &pending)?;
-    let mut session = match Session::spawn(&argv, &cwd, &request, &askpass, &config.askpass) {
+    let mut session = match Session::spawn(&argv, &cwd, &request, &askpass, config) {
         Ok(session) => session,
         Err(error) => {
             return frame::write_frame(
@@ -188,6 +208,26 @@ fn await_decision<S: AsFd>(inbox: &Inbox, id: &str, socket: &S) -> io::Result<Op
     }
 }
 
+#[derive(Clone, Copy)]
+struct GuestLeft;
+
+fn ask_approval_server<S: AsFd>(
+    server: &Path,
+    pending: &Pending,
+    socket: &S,
+) -> Result<Option<Decision>, ExchangeError> {
+    let mut exchange = approval_socket::Exchange::start(server, pending)?;
+    let guest = Watch {
+        fd: socket.as_fd(),
+        events: guest_left(),
+        cause: GuestLeft,
+    };
+    Ok(match exchange.await_reply::<CommandVerdict, _>(&[guest])? {
+        Awaited::Replied(verdict) => Some(verdict.into()),
+        Awaited::Interrupted(GuestLeft) => None,
+    })
+}
+
 struct Session {
     child: Child,
     group: Pid,
@@ -207,7 +247,7 @@ impl Session {
         cwd: &Path,
         request: &Request,
         askpass: &crate::askpass::Context,
-        helper: &Path,
+        config: &Config,
     ) -> io::Result<Self> {
         let mut command = Command::new(OsStr::from_bytes(&argv[0]));
         for argument in &argv[1..] {
@@ -215,7 +255,11 @@ impl Session {
         }
         command.current_dir(cwd);
         if !request.pty && !request.detach {
-            askpass.configure(&mut command, helper);
+            askpass.configure(
+                &mut command,
+                &config.askpass,
+                config.approval_socket.as_deref(),
+            );
         }
         if let Some(term) = &request.term {
             command.env("TERM", OsStr::from_bytes(term));

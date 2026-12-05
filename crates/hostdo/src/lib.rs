@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod approval_socket;
 pub mod askpass;
 pub mod broker;
 pub mod proto;

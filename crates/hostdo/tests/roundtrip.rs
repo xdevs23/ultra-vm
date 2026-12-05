@@ -105,17 +105,39 @@ fn broker_with(
     id: &'static str,
     live: std::sync::Arc<Live>,
 ) -> thread::JoinHandle<()> {
-    let config = Config {
+    serve_in_thread(config(dir, None), socket, id, live)
+}
+
+fn broker_asking(dir: &Path, socket: UnixStream, server: &Path) -> thread::JoinHandle<()> {
+    let config = config(dir, Some(server.to_path_buf()));
+    serve_in_thread(
+        config,
+        socket,
+        "request",
+        std::sync::Arc::new(Live::default()),
+    )
+}
+
+fn config(dir: &Path, approval_socket: Option<PathBuf>) -> Config {
+    Config {
         vm_dir: dir.to_path_buf(),
         vm_id: "test".into(),
         project: "test".into(),
         cid: 3,
         port: 0,
         askpass: PathBuf::from(env!("CARGO_BIN_EXE_hostdo-askpass")),
-    };
-    let dir = dir.to_path_buf();
+        approval_socket,
+    }
+}
+
+fn serve_in_thread(
+    config: Config,
+    socket: UnixStream,
+    id: &'static str,
+    live: std::sync::Arc<Live>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let inbox = Inbox::open(&dir).expect("open the request directory");
+        let inbox = Inbox::open(&config.vm_dir).expect("open the request directory");
         let mut socket = socket;
         serve(&config, &inbox, &live, &mut socket, id).expect("serve the request");
     })
@@ -732,7 +754,7 @@ fn terminating_a_notification_removes_it_while_the_command_stays_alive() {
             .unwrap();
         let bin = std::path::Path::new(env!("CARGO_BIN_EXE_hostdo-askpass"));
         let mut command = std::process::Command::new(bin);
-        context.configure(&mut command, bin);
+        context.configure(&mut command, bin, None);
         let mut child = command
             .env("SSH_ASKPASS_PROMPT", "none")
             .arg("Touch the security key")
@@ -935,14 +957,7 @@ fn input_sent_without_credit_ends_the_command_and_is_reported() {
     let dir = vm_dir();
     let (mut guest, mut host) = UnixStream::pair().expect("a socket pair");
     let approver = answer_with(dir.clone(), Decision::Approved);
-    let config = Config {
-        vm_dir: dir.to_path_buf(),
-        vm_id: "test".into(),
-        project: "test".into(),
-        cid: 3,
-        port: 0,
-        askpass: PathBuf::from(env!("CARGO_BIN_EXE_hostdo-askpass")),
-    };
+    let config = config(&dir, None);
     let inbox = Inbox::open(&dir).expect("open the request directory");
     let served =
         thread::spawn(move || serve(&config, &inbox, &Live::default(), &mut host, "request"));
@@ -1034,4 +1049,271 @@ fn a_starting_broker_withdraws_the_commands_an_earlier_broker_left() {
         .map(|pending| pending.id)
         .collect();
     assert_eq!(waiting, [prompt.id]);
+}
+
+fn approval_server(dir: &Path) -> (std::os::unix::net::UnixListener, PathBuf) {
+    let path = dir.join("approval.sock");
+    let listener =
+        std::os::unix::net::UnixListener::bind(&path).expect("listen on the approval socket");
+    (listener, path)
+}
+
+fn next_request(
+    listener: &std::os::unix::net::UnixListener,
+) -> (UnixStream, hostdo::approval::Pending) {
+    use std::io::BufRead;
+    let (stream, _) = listener.accept().expect("accept a request");
+    let mut line = String::new();
+    std::io::BufReader::new(&stream)
+        .read_line(&mut line)
+        .expect("read the request line");
+    let pending = serde_json::from_str(&line).expect("the request line is a pending request");
+    (stream, pending)
+}
+
+fn reply(mut stream: UnixStream, line: &[u8]) {
+    use std::io::Write;
+    stream.write_all(line).expect("send the reply");
+}
+
+fn inbox_files(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir.join("hostdo"))
+        .expect("list the request directory")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".json") || name.contains("askpass"))
+        .collect()
+}
+
+#[test]
+fn an_approval_over_the_approval_socket_runs_the_command_without_an_inbox_request() {
+    let dir = vm_dir();
+    let (listener, server) = approval_server(&dir);
+    let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+    let approver = thread::spawn(move || {
+        let (stream, pending) = next_request(&listener);
+        assert_eq!(pending.command, "sh -c 'printf ready; exit 7'");
+        assert_eq!(pending.description, "Say something");
+        assert!(pending.prompt.is_none());
+        reply(stream, b"{\"approved\": true}\n");
+    });
+    let served = broker_asking(&dir, host, &server);
+
+    frame::write_frame(
+        &mut guest,
+        &request(&[b"sh", b"-c", b"printf ready; exit 7"]),
+    )
+    .expect("send the request");
+    let (_, output, code) = drain(&mut guest);
+
+    assert_eq!(output, b"ready");
+    assert_eq!(code, 7);
+    approver.join().expect("the approver finished");
+    served.join().expect("the broker finished");
+    assert_eq!(inbox_files(&dir), Vec::<String>::new());
+}
+
+#[test]
+fn a_denial_over_the_approval_socket_reaches_the_guest() {
+    let dir = vm_dir();
+    let (listener, server) = approval_server(&dir);
+    let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+    let approver = thread::spawn(move || {
+        let (stream, _) = next_request(&listener);
+        reply(
+            stream,
+            b"{\"approved\": false, \"reason\": \"review first\"}\n",
+        );
+    });
+    let served = broker_asking(&dir, host, &server);
+
+    let witness = dir.join("ran");
+    frame::write_frame(
+        &mut guest,
+        &request(&[
+            b"sh",
+            b"-c",
+            format!("touch {}", witness.display()).as_bytes(),
+        ]),
+    )
+    .expect("send the request");
+    let (frames, _, _) = drain(&mut guest);
+
+    assert!(matches!(
+        frames.first(),
+        Some(HostFrame::Denied { reason: Some(reason) }) if reason == "review first"
+    ));
+    assert!(!witness.exists(), "a denied command left a trace behind");
+    approver.join().expect("the approver finished");
+    served.join().expect("the broker finished");
+}
+
+#[test]
+fn an_unreachable_approval_server_fails_the_command_without_running_it() {
+    let dir = vm_dir();
+    let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+    let served = broker_asking(&dir, host, &dir.join("nobody-listens.sock"));
+
+    let witness = dir.join("ran");
+    frame::write_frame(
+        &mut guest,
+        &request(&[
+            b"sh",
+            b"-c",
+            format!("touch {}", witness.display()).as_bytes(),
+        ]),
+    )
+    .expect("send the request");
+    let (frames, _, _) = drain(&mut guest);
+
+    assert!(matches!(frames.first(), Some(HostFrame::Failed(_))));
+    assert!(!witness.exists(), "an unapproved command ran");
+    served.join().expect("the broker finished");
+    assert_eq!(inbox_files(&dir), Vec::<String>::new());
+}
+
+#[test]
+fn an_approval_server_that_hangs_up_fails_the_command_without_running_it() {
+    let dir = vm_dir();
+    let (listener, server) = approval_server(&dir);
+    let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+    let approver = thread::spawn(move || drop(next_request(&listener)));
+    let served = broker_asking(&dir, host, &server);
+
+    let witness = dir.join("ran");
+    frame::write_frame(
+        &mut guest,
+        &request(&[
+            b"sh",
+            b"-c",
+            format!("touch {}", witness.display()).as_bytes(),
+        ]),
+    )
+    .expect("send the request");
+    let (frames, _, _) = drain(&mut guest);
+
+    assert!(matches!(frames.first(), Some(HostFrame::Failed(_))));
+    assert!(!witness.exists(), "an unapproved command ran");
+    approver.join().expect("the approver finished");
+    served.join().expect("the broker finished");
+}
+
+#[test]
+fn a_guest_that_leaves_cancels_its_request_on_the_approval_socket() {
+    let dir = vm_dir();
+    let (listener, server) = approval_server(&dir);
+    let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+    let (asked, request_arrived) = std::sync::mpsc::channel();
+    let approver = thread::spawn(move || {
+        let (mut stream, _) = next_request(&listener);
+        asked.send(()).expect("report the request");
+        let mut byte = [0u8; 1];
+        stream
+            .read(&mut byte)
+            .expect("wait for the broker to leave")
+    });
+    let served = broker_asking(&dir, host, &server);
+
+    frame::write_frame(&mut guest, &request(&[b"true"])).expect("send the request");
+    request_arrived.recv().expect("the request arrived");
+    drop(guest);
+
+    assert_eq!(approver.join().expect("the approver finished"), 0);
+    served.join().expect("the broker finished");
+}
+
+struct SocketPrompt {
+    script: &'static [u8],
+    text: &'static str,
+    needs_answer: bool,
+    reply: &'static [u8],
+    output: &'static [u8],
+    code: i32,
+}
+
+#[test]
+fn askpass_prompts_go_over_the_approval_socket() {
+    let prompts = [
+        SocketPrompt {
+            script: b"\"$SSH_ASKPASS\" 'Password:'",
+            text: "Password:",
+            needs_answer: true,
+            reply: b"{\"answer\": \"yes\"}\n",
+            output: b"yes\n",
+            code: 0,
+        },
+        SocketPrompt {
+            script: b"\"$SSH_ASKPASS\" 'Password:'",
+            text: "Password:",
+            needs_answer: true,
+            reply: b"{\"approved\": false}\n",
+            output: b"",
+            code: 1,
+        },
+        SocketPrompt {
+            script: b"SSH_ASKPASS_PROMPT=none \"$SSH_ASKPASS\" 'Touch the security key'",
+            text: "Touch the security key",
+            needs_answer: false,
+            reply: b"{\"acknowledged\": true}\n",
+            output: b"",
+            code: 0,
+        },
+    ];
+    for prompt in prompts {
+        let dir = vm_dir();
+        let (listener, server) = approval_server(&dir);
+        let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+        let approver = thread::spawn(move || {
+            let (command, _) = next_request(&listener);
+            reply(command, b"{\"approved\": true}\n");
+            let (asked, pending) = next_request(&listener);
+            assert_eq!(pending.description, "Say something");
+            let shown = pending.prompt.expect("the helper sent its prompt");
+            assert_eq!(shown.text(), prompt.text);
+            assert_eq!(shown.needs_answer(), prompt.needs_answer);
+            reply(asked, prompt.reply);
+        });
+        let served = broker_asking(&dir, host, &server);
+
+        frame::write_frame(&mut guest, &request(&[b"sh", b"-c", prompt.script]))
+            .expect("send the request");
+        let (_, output, code) = drain(&mut guest);
+
+        assert_eq!(output, prompt.output);
+        assert_eq!(code, prompt.code);
+        approver.join().expect("the approver finished");
+        served.join().expect("the broker finished");
+        assert_eq!(inbox_files(&dir), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_guest_that_leaves_cancels_its_askpass_prompt_on_the_approval_socket() {
+    let dir = vm_dir();
+    let (listener, server) = approval_server(&dir);
+    let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+    let (asked, prompt_arrived) = std::sync::mpsc::channel();
+    let approver = thread::spawn(move || {
+        let (command, _) = next_request(&listener);
+        reply(command, b"{\"approved\": true}\n");
+        let (mut prompt, _) = next_request(&listener);
+        asked.send(()).expect("report the prompt");
+        let mut byte = [0u8; 1];
+        prompt
+            .read(&mut byte)
+            .expect("wait for the helper to leave")
+    });
+    let served = broker_asking(&dir, host, &server);
+
+    frame::write_frame(
+        &mut guest,
+        &request(&[b"sh", b"-c", b"exec \"$SSH_ASKPASS\" 'Password:'"]),
+    )
+    .expect("send the request");
+    prompt_arrived.recv().expect("the prompt arrived");
+    drop(guest);
+
+    assert_eq!(approver.join().expect("the approver finished"), 0);
+    served.join().expect("the broker finished");
+    assert_eq!(inbox_files(&dir), Vec::<String>::new());
 }

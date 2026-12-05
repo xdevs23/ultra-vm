@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MIT
 use crate::approval::{self, Inbox, Pending, Prompt};
+use crate::approval_socket::{self, Awaited, PromptReply, Watch, APPROVAL_SOCKET_VAR};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+use nix::sys::signal::{SigSet, Signal};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
+use std::os::fd::AsFd;
+use std::path::Path;
 use std::{fs, io, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, process::Command};
+use vm_log::log;
 
 const CONTEXT: &str = "HOSTDO_ASKPASS_CONTEXT";
 
@@ -27,11 +35,14 @@ impl Context {
         })
     }
 
-    pub fn configure(&self, command: &mut Command, helper: &std::path::Path) {
+    pub fn configure(&self, command: &mut Command, helper: &Path, approval_socket: Option<&Path>) {
         command
             .env("SSH_ASKPASS", helper)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env(CONTEXT, &self.path);
+        if let Some(socket) = approval_socket {
+            command.env(APPROVAL_SOCKET_VAR, socket);
+        }
     }
 }
 
@@ -42,12 +53,6 @@ impl Drop for Context {
 }
 
 pub fn run() -> io::Result<bool> {
-    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-    use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
-    use nix::sys::signal::{SigSet, Signal};
-    use nix::sys::signalfd::{SfdFlags, SignalFd};
-    use std::os::fd::AsFd;
-
     let mut stopping = SigSet::empty();
     for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
         stopping.add(signal);
@@ -77,11 +82,20 @@ pub fn run() -> io::Result<bool> {
             .to_string_lossy(),
     );
     let notification = std::env::var("SSH_ASKPASS_PROMPT").is_ok_and(|hint| hint == "none");
-    pending.prompt = Some(if notification {
+    let prompt = if notification {
         Prompt::Notification(text)
     } else {
         Prompt::Input(text)
-    });
+    };
+    pending.prompt = Some(prompt.clone());
+    if let Some(server) = approval_socket::configured_socket() {
+        let asked = Asked {
+            pending: &pending,
+            prompt: &prompt,
+            context: &path,
+        };
+        return asked.ask_approval_server(&server, &watch, &signals);
+    }
     let _published = inbox.publish_prompt(&pending, &path)?;
     loop {
         if !path.exists() {
@@ -110,5 +124,81 @@ pub fn run() -> io::Result<bool> {
             return Ok(false);
         }
         while matches!(watch.read_events(), Ok(events) if !events.is_empty()) {}
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Wake {
+    Stopping,
+    InboxChanged,
+}
+
+struct Asked<'a> {
+    pending: &'a Pending,
+    prompt: &'a Prompt,
+    context: &'a Path,
+}
+
+impl Asked<'_> {
+    fn ask_approval_server(
+        &self,
+        server: &Path,
+        watch: &Inotify,
+        signals: &SignalFd,
+    ) -> io::Result<bool> {
+        let mut exchange = match approval_socket::Exchange::start(server, self.pending) {
+            Ok(exchange) => exchange,
+            Err(error) => {
+                log!("hostdo-askpass: {error}");
+                return Ok(false);
+            }
+        };
+        let watches = [
+            Watch {
+                fd: signals.as_fd(),
+                events: PollFlags::POLLIN,
+                cause: Wake::Stopping,
+            },
+            Watch {
+                fd: watch.as_fd(),
+                events: PollFlags::POLLIN,
+                cause: Wake::InboxChanged,
+            },
+        ];
+        loop {
+            if !self.context.exists() {
+                return Ok(false);
+            }
+            match exchange.await_reply::<PromptReply, _>(&watches) {
+                Ok(Awaited::Replied(reply)) => return self.take_reply(reply),
+                Ok(Awaited::Interrupted(Wake::Stopping)) => return Ok(false),
+                Ok(Awaited::Interrupted(Wake::InboxChanged)) => {
+                    while matches!(watch.read_events(), Ok(events) if !events.is_empty()) {}
+                }
+                Err(error) => {
+                    log!("hostdo-askpass: {error}");
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    fn take_reply(&self, reply: PromptReply) -> io::Result<bool> {
+        match (self.prompt, reply) {
+            (Prompt::Input(_), PromptReply::Answered(answer)) => {
+                writeln!(io::stdout(), "{}", answer.text())?;
+                Ok(true)
+            }
+            (Prompt::Notification(_), PromptReply::Acknowledged) => Ok(true),
+            (_, PromptReply::Declined) => Ok(false),
+            (Prompt::Input(_), PromptReply::Acknowledged) => {
+                log!("hostdo-askpass: the approval server acknowledged a prompt that needs an answer");
+                Ok(false)
+            }
+            (Prompt::Notification(_), PromptReply::Answered(_)) => {
+                log!("hostdo-askpass: the approval server answered a notification that takes no answer");
+                Ok(false)
+            }
+        }
     }
 }

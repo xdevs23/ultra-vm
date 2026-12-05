@@ -1,4 +1,5 @@
 use hostdo::approval::{self, Inbox};
+use hostdo::approval_socket;
 use hostdo::broker::{serve, Config, Live};
 use nix::sys::signal::{SigSet, Signal};
 use std::path::PathBuf;
@@ -47,6 +48,7 @@ fn main() {
         askpass: std::env::current_exe()
             .expect("broker executable")
             .with_file_name("hostdo-askpass"),
+        approval_socket: approval_socket::configured_socket(),
     };
 
     let inbox = Inbox::open(&config.vm_dir).expect("open the request directory");
