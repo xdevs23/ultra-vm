@@ -11,7 +11,7 @@
     };
 
     voidport = {
-      url = "github:xdevs23/voidport/v2.0.0-beta12";
+      url = "github:xdevs23/voidport/v2.0.0-beta13";
       inputs.nixpkgs.follows = "nixpkgs-guest";
     };
 
