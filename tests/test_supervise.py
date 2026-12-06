@@ -86,8 +86,7 @@ echo "$$" > {self.keeper_pid}
         return self.stand_in("socket-binder", body)
 
     def supervise(self, hostdo_broker, file_server, host_service="true", gpu_relay=None,
-                  socket_binder=None, voidport_keeper=None, stderr=subprocess.DEVNULL,
-                  without_privileges=False):
+                  socket_binder=None, voidport_keeper=None, stderr=subprocess.DEVNULL):
         qemu = self.base / "qemu-system-x86"
         qemu.symlink_to(self.bash)
         runner = self.base / "runner" / "bin"
@@ -124,10 +123,8 @@ echo "$$" > {self.keeper_pid}
                 script = script.replace(placeholder, command)
         supervisor_script = self.base / "supervise.sh"
         supervisor_script.write_text(script)
-        unprivileged = ["unshare", "--user", "--map-user=1", "--map-group=1"]
         supervisor = subprocess.Popen(
-            [*(unprivileged if without_privileges else []),
-             self.bash, str(supervisor_script), str(self.vm), str(self.vm / "data"),
+            [self.bash, str(supervisor_script), str(self.vm), str(self.vm / "data"),
              str(runner.parent), str(self.registry), "vm", str(self.base), "42", "49194",
              "namespace", "project", "49195", "127.0.0.1:0"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
@@ -325,24 +322,6 @@ exit 0""")
         reported = supervisor.stderr.read()
         self.assertNotIn(b"voidport keeper", reported)
         self.assertNotIn(b"keeper-disconnected", reported)
-
-    def test_a_handed_off_vm_is_removed_with_the_locked_store_paths_its_guest_built(self):
-        built = self.vm / "nix-store" / "0000-built-in-the-guest"
-        (built / "bin").mkdir(parents=True)
-        (built / "bin" / "program").write_text("built\n")
-        (built / "bin" / "program").chmod(0o444)
-        (built / "bin").chmod(0o555)
-        (built / "sealed").mkdir()
-        (built / "sealed" / "data").write_text("sealed\n")
-        (built / "sealed").chmod(0o000)
-        built.chmod(0o555)
-        (self.vm / "handed-off").touch()
-        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server(),
-                                    without_privileges=True)
-        with open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
-            vm_may_end.write(b"\n")
-            self.assertEqual(supervisor.wait(), 0)
-        self.assertFalse(self.vm.exists())
 
 if __name__ == "__main__":
     unittest.main()

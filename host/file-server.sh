@@ -239,16 +239,17 @@ serve_on_vhost_user() {
 }
 
 compose_namespace() {
-  local namespace="$1" rules="$2" mode path target names_file rule
+  local namespace="$1" rules="$2" mode path target
   ctl namespace delete "$namespace" >/dev/null 2>&1 || true
   ctl namespace create --ownership map --uid-map uid:0 --gid-map gid:0 \
     --unmapped passthrough "$namespace" >/dev/null || return 1
-  while IFS=$'\t' read -r mode path target names_file; do
+  while IFS=$'\t' read -r mode path target; do
     [ -n "$mode" ] || continue
-    rule=(--mode "$mode" "$namespace" "$path")
-    [ -z "$target" ] || rule+=(--target "$target")
-    [ -z "$names_file" ] || rule+=(--names-file "$names_file")
-    ctl rule add "${rule[@]}" >/dev/null || return 1
+    if [ -n "$target" ]; then
+      ctl rule add --mode "$mode" "$namespace" "$path" --target "$target" >/dev/null || return 1
+    else
+      ctl rule add --mode "$mode" "$namespace" "$path" >/dev/null || return 1
+    fi
   done < "$rules"
 }
 

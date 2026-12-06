@@ -43,7 +43,6 @@ reap() {
     case "$VM_DIR" in
       */vms/*)
         cd /
-        chmod -R u+rwX "$VM_DIR/nix-store" 2>/dev/null || true
         rm -rf "$VM_DIR" 2>/dev/null || true
         ;;
       *)

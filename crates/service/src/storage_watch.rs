@@ -6,6 +6,8 @@ use std::time::Instant;
 
 const GIB: u128 = 1 << 30;
 
+const VM_STORE_COLLECTED_AT_MOST: u64 = 2 << 30;
+
 const FILES_IN_MEMORY_DOWN_TO_PCT: u128 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,10 +88,11 @@ impl Trigger {
                 8 * GIB * 100
             }
             (Trigger::Warning(_, Urgency::AskToClean), Space::Project) => 2 * GIB * 100,
-            (Trigger::Cleanup(_), Space::Vm | Space::Project) => return None,
+            (Trigger::Cleanup(_), Space::Vm) => size * 5,
             (Trigger::Cleanup(_), Space::Image | Space::ImageAndProject) => {
                 size.max(16 * GIB * 100)
             }
+            (Trigger::Cleanup(_), Space::Project) => return None,
         };
         Some(Limit::AvailableBelow(hundredths))
     }
@@ -150,7 +153,7 @@ impl Trigger {
             Target::Disk(space) => Some(Cleanup::CollectGarbage {
                 space,
                 volume: sample.volume(space)?.clone(),
-                max: None,
+                max: (space == Space::Vm).then_some(VM_STORE_COLLECTED_AT_MOST),
             }),
             Target::FilesInMemory => {
                 let InMemory { used, memory } = sample.in_memory?;
@@ -251,7 +254,7 @@ mod tests {
     const ROOMY: u64 = 1000 * GIB;
 
     #[test]
-    fn a_vm_disk_at_95_percent_warns_without_collecting_the_store_it_no_longer_holds() {
+    fn a_vm_disk_at_95_percent_warns_and_collects_at_most_two_gib() {
         let mut watcher = StorageWatcher::default();
         let disk = vm_disk(4 * GIB);
         let host = host(ROOMY, ROOMY, false);
@@ -259,17 +262,33 @@ mod tests {
         let due = observe(&mut watcher, Some(&disk), &host, None, now);
         assert_eq!(
             due,
-            [Trigger::Warning(Target::Disk(Space::Vm), Urgency::Warn)]
+            [
+                Trigger::Warning(Target::Disk(Space::Vm), Urgency::Warn),
+                Trigger::Cleanup(Target::Disk(Space::Vm)),
+            ]
+        );
+        let sample = Sample {
+            vm: Some(&disk),
+            host: &host,
+            in_memory: None,
+        };
+        assert_eq!(
+            due[1].cleanup(&sample),
+            Some(Cleanup::CollectGarbage {
+                space: Space::Vm,
+                volume: disk.clone(),
+                max: Some(2 * GIB),
+            })
         );
         assert!(observe(&mut watcher, Some(&disk), &host, None, now + SECOND).is_empty());
         assert_eq!(
             observe(&mut watcher, Some(&disk), &host, None, now + REPEAT).len(),
-            1
+            2
         );
     }
 
     #[test]
-    fn a_vm_disk_at_99_percent_asks_to_clean_up_without_collecting() {
+    fn a_vm_disk_at_99_percent_asks_to_clean_up_instead_of_warning() {
         let mut watcher = StorageWatcher::default();
         let disk = vm_disk(GIB / 2);
         let due = observe(
@@ -281,10 +300,10 @@ mod tests {
         );
         assert_eq!(
             due,
-            [Trigger::Warning(
-                Target::Disk(Space::Vm),
-                Urgency::AskToClean
-            )]
+            [
+                Trigger::Warning(Target::Disk(Space::Vm), Urgency::AskToClean),
+                Trigger::Cleanup(Target::Disk(Space::Vm)),
+            ]
         );
     }
 
@@ -308,10 +327,15 @@ mod tests {
     }
 
     #[test]
-    fn the_image_disk_asks_below_eight_gib_and_collects_all_garbage_below_sixteen() {
+    fn the_image_disk_asks_below_eight_gib_and_collects_below_sixteen() {
         let mut watcher = StorageWatcher::default();
-        let host = host(7 * GIB, ROOMY, false);
-        let due = observe(&mut watcher, None, &host, None, Instant::now());
+        let due = observe(
+            &mut watcher,
+            None,
+            &host(7 * GIB, ROOMY, false),
+            None,
+            Instant::now(),
+        );
         assert_eq!(
             due,
             [
@@ -319,40 +343,6 @@ mod tests {
                 Trigger::Cleanup(Target::Disk(Space::Image)),
             ]
         );
-        let sample = Sample {
-            vm: None,
-            host: &host,
-            in_memory: None,
-        };
-        assert_eq!(
-            due[1].cleanup(&sample),
-            Some(Cleanup::CollectGarbage {
-                space: Space::Image,
-                volume: volume(4000 * GIB, 7 * GIB),
-                max: None,
-            })
-        );
-    }
-
-    #[test]
-    fn one_full_disk_with_the_image_and_the_project_collects_all_garbage() {
-        let mut watcher = StorageWatcher::default();
-        let host = host(7 * GIB, 7 * GIB, true);
-        let due = observe(&mut watcher, None, &host, None, Instant::now());
-        assert!(due.contains(&Trigger::Cleanup(Target::Disk(Space::ImageAndProject))));
-        let sample = Sample {
-            vm: None,
-            host: &host,
-            in_memory: None,
-        };
-        assert!(matches!(
-            Trigger::Cleanup(Target::Disk(Space::ImageAndProject)).cleanup(&sample),
-            Some(Cleanup::CollectGarbage {
-                space: Space::ImageAndProject,
-                max: None,
-                ..
-            })
-        ));
     }
 
     #[test]

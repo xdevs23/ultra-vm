@@ -27,7 +27,6 @@ impl Namespace {
             },
             pattern: None,
             target: Some(folder.path.clone()),
-            names_file: None,
         }
     }
 
