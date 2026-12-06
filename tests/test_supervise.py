@@ -10,6 +10,9 @@ from pathlib import Path
 
 SUPERVISOR = Path(__file__).resolve().parent.parent / "host" / "supervise.sh"
 VOIDPORT_SOCKET = "keeper-test.sock"
+VOIDPORT_TAG = "voidport-test"
+VOIDPORT_QUEUES = "3"
+VOIDPORT_DAX_WINDOW = str(64 * 1024 * 1024)
 
 
 class SuperviseTests(unittest.TestCase):
@@ -102,6 +105,9 @@ echo "$$" > {self.keeper_pid}
             ("@fileServer@", str(file_server)),
             ("@voidportKeeper@", str(voidport_keeper or self.voidport_keeper())),
             ("@voidportSocket@", VOIDPORT_SOCKET),
+            ("@voidportTag@", VOIDPORT_TAG),
+            ("@voidportQueues@", VOIDPORT_QUEUES),
+            ("@voidportDaxWindow@", VOIDPORT_DAX_WINDOW),
             ("@setpriv@", "setpriv"),
             ("@hostdoBroker@", str(hostdo_broker)),
             ("@shareBroker@", str(share_broker)),
@@ -260,6 +266,9 @@ read -r _ < {self.never_written}""")
             str(self.vm),
             "--vm", VOIDPORT_SOCKET,
             "--server", "/run/voidport/vhost-user.sock",
+            "--tag", VOIDPORT_TAG,
+            "--queues", VOIDPORT_QUEUES,
+            "--dax-window", VOIDPORT_DAX_WINDOW,
         ])
 
     def test_the_voidport_keeper_ends_with_the_vm(self):

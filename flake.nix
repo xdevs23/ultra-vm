@@ -41,11 +41,15 @@
       lib = nixpkgs.lib;
       systems = [ "x86_64-linux" ];
 
-      voidportVirtio = {
+      voidportVirtio = rec {
         socket = "voidport.sock";
         tag = "voidport-0";
         queues = 2;
+        numVqs = queues + 1;
         vqSize = 128;
+        virtioId = 26;
+        configSize = 40;
+        daxWindow = 256 * 1024 * 1024;
       };
 
       outputsFor =
@@ -129,6 +133,9 @@
               "@fileServer@" = fileServerTool;
               "@voidportKeeper@" = "${voidportPackage}/bin/voidport-keeper";
               "@voidportSocket@" = voidportVirtio.socket;
+              "@voidportTag@" = voidportVirtio.tag;
+              "@voidportQueues@" = toString voidportVirtio.queues;
+              "@voidportDaxWindow@" = toString voidportVirtio.daxWindow;
               "@setpriv@" = lib.getExe' pkgs.util-linux "setpriv";
               "@hostService@" = lib.getExe' crates.service "isolated-vm-host-service";
               "@hostdoBroker@" = lib.getExe' crates.hostdo "hostdo-broker";
@@ -263,8 +270,9 @@
                     "@gpuDeviceConfig@" = "${ftlproxyPackages.lib.transportDeviceConfig gpuSocket}";
                     "@relayLauncher@" = relayLauncher;
                     "@voidportSocket@" = voidportVirtio.socket;
-                    "@voidportTag@" = voidportVirtio.tag;
-                    "@voidportQueues@" = toString voidportVirtio.queues;
+                    "@voidportVirtioId@" = toString voidportVirtio.virtioId;
+                    "@voidportConfigSize@" = toString voidportVirtio.configSize;
+                    "@voidportNumVqs@" = toString voidportVirtio.numVqs;
                     "@voidportVqSize@" = toString voidportVirtio.vqSize;
                   };
                 };

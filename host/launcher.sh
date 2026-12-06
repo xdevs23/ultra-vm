@@ -437,7 +437,7 @@ for _af in "${AUX_FOLDERS[@]}"; do
   add_rule "$_af_mode" "$_af_src" "$_af_src"
 done
 
-DIRECT_IO="${ISOLATED_VM_DIRECT_IO:-all}"
+DIRECT_IO="${ISOLATED_VM_DIRECT_IO:-none}"
 case "$DIRECT_IO" in
   bulk|all|none) ;;
   *)
@@ -619,7 +619,7 @@ QEMU_ARGS="$VM_DIR/qemu-args"
   printf -- '-device\nvirtio-9p-pci,fsdev=ivmfs0,mount_tag=ivm-runtime\n'
   printf -- '-device\nvhost-vsock-pci,guest-cid=%s\n' "$VSOCK_CID"
   printf -- '-chardev\nsocket,id=voidport,path=@voidportSocket@\n'
-  printf -- '-device\nvhost-user-fs-pci,chardev=voidport,tag=@voidportTag@,num-request-queues=@voidportQueues@,queue-size=@voidportVqSize@\n'
+  printf -- '-device\nvhost-user-test-device-pci,chardev=voidport,virtio-id=@voidportVirtioId@,config_size=@voidportConfigSize@,num_vqs=@voidportNumVqs@,vq_size=@voidportVqSize@\n'
 } > "$QEMU_ARGS"
 
 if [ -n "${ISOLATED_VM_STORE_RW_GB-}" ]; then
