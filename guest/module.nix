@@ -969,14 +969,12 @@ in
       ];
       before = [
         "nix-daemon.service"
-        "nix-daemon.socket"
         "isolated-vm-guest-service.service"
         "isolated-vm-session.service"
         "multi-user.target"
       ];
       requiredBy = [
         "nix-daemon.service"
-        "nix-daemon.socket"
       ];
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
