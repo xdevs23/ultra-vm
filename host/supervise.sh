@@ -82,7 +82,6 @@ start_file_server_keeper
 
 @setpriv@ --pdeathsig=TERM @voidportKeeper@ \
   --vm @voidportSocket@ --server "$(@fileServer@ vhost-user-socket)" \
-  --tag @voidportTag@ --queues @voidportQueues@ --dax-window @voidportDaxWindow@ \
   >>"$VM_DIR/voidport-keeper.log" 2>&1 &
 VOIDPORT_KEEPER_PID=$!
 for _ in $(seq 1 100); do

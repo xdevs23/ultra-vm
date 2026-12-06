@@ -205,7 +205,7 @@ let
     fi
 
     _view_opts="--read-only"
-    [ "''${ISOLATED_VM_DIRECT_IO:-none}" != "none" ] && _view_opts="$_view_opts --direct-io"
+    [ "''${ISOLATED_VM_DIRECT_IO:-all}" != "none" ] && _view_opts="$_view_opts --direct-io"
     mkdir -p /run/isolated-vm-ns
     if ! ${pkgs.util-linux}/bin/mountpoint -q /run/isolated-vm-ns; then
       ${voidport}/bin/voidport mount $_view_opts "$url" /run/isolated-vm-ns
@@ -258,7 +258,7 @@ let
     mount_url="voidport+virtio://${deviceTag}/@''${ISOLATED_VM_NAMESPACE}"
 
     _dio=""
-    [ "''${ISOLATED_VM_DIRECT_IO:-none}" != "none" ] && _dio="--direct-io"
+    [ "''${ISOLATED_VM_DIRECT_IO:-all}" != "none" ] && _dio="--direct-io"
 
     ${inStoreFunction}
 
@@ -417,13 +417,39 @@ let
     trap '/bin/umount "$_bootstrap" 2>/dev/null || true; /bin/rmdir "$_bootstrap" 2>/dev/null || true' EXIT
     /bin/mount -t 9p -o ${lib.concatStringsSep "," runtimeMountOptions} ${runtimeTag} "$_bootstrap"
     _namespace=$(. "$_bootstrap/env" && printf '%s' "''${ISOLATED_VM_NAMESPACE-}")
-    _direct_io=$(. "$_bootstrap/env" && printf '%s' "''${ISOLATED_VM_DIRECT_IO:-none}")
+    _direct_io=$(. "$_bootstrap/env" && printf '%s' "''${ISOLATED_VM_DIRECT_IO:-all}")
     : "''${_namespace:?the bootstrap env did not carry a namespace}"
 
     /bin/udevadm settle --timeout=30 \
       || echo "isolated-vm: udev did not settle within 30 seconds" >&2
-    set -- /sys/bus/virtio/drivers/voidport/virtio*
-    if [ ! -e "$1" ]; then
+
+    _voidport_bound() {
+      set -- /sys/bus/virtio/drivers/voidport/virtio*
+      [ -e "$1" ]
+    }
+
+    _hand_over_from_virtiofs() {
+      for _instance in /sys/fs/virtiofs/*; do
+        [ -r "$_instance/tag" ] || continue
+        _tag=
+        IFS= read -r _tag < "$_instance/tag" || [ -n "$_tag" ] || continue
+        [ "$_tag" = "${deviceTag}" ] || continue
+        _virtio=$(cd -P "$_instance/device" && printf '%s' "''${PWD##*/}") || {
+          echo "isolated-vm: $_instance has no virtio device" >&2
+          return
+        }
+        echo "$_virtio" > /sys/bus/virtio/drivers/virtiofs/unbind || {
+          echo "isolated-vm: unbinding $_virtio from virtiofs failed" >&2
+          return
+        }
+        echo "$_virtio" > /sys/bus/virtio/drivers/voidport/bind \
+          || echo "isolated-vm: binding $_virtio to voidport failed" >&2
+        return
+      done
+    }
+
+    _voidport_bound || _hand_over_from_virtiofs
+    if ! _voidport_bound; then
       echo "isolated-vm: udev settled, but no virtio device is bound to the voidport module;" \
         "the host did not attach the ${deviceTag} device or 60-voidport.rules did not bind it" >&2
       exit 1
