@@ -1,0 +1,56 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Gives vhost-user-test-device-pci one MSI-X vector per queue plus one for config changes, and
+a vectors property, in QEMU 11.1.2.
+
+The realize set nvectors to 1. Linux virtio-pci needs at least two MSI-X vectors (one for
+config changes and one shared by the queues), so with one vector it fell back to legacy INTx
+for every queue. The device now takes num_vqs + 1 vectors unless the vectors property sets
+another count, as other virtio PCI devices do.
+
+vhost-user-base keeps use_guest_notifier_mask off. With KVM irqfds, virtio-pci masks an
+MSI-X vector by detaching its irqfd and reports pending interrupts from the eventfd, so
+delivery needs no guest notifier mask callbacks. Those callbacks would send
+VHOST_USER_SET_VRING_CALL, which waits for the reply of the back-end with
+VHOST_USER_PROTOCOL_F_REPLY_ACK, from the vCPU thread under the BQL on each MSI-X mask change,
+while a back-end may be waiting for QEMU to answer a VHOST_USER_BACKEND_SHMEM_MAP that the
+main loop handles only with the BQL.
+
+--- a/hw/virtio/vhost-user-test-device-pci.c
++++ b/hw/virtio/vhost-user-test-device-pci.c
+@@ -25,6 +25,11 @@ struct VHostUserDevicePCI {
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(VHostUserDevicePCI, VHOST_USER_TEST_DEVICE_PCI)
+ 
++static const Property vhost_user_device_pci_properties[] = {
++    DEFINE_PROP_UINT32("vectors", VirtIOPCIProxy, nvectors,
++                       DEV_NVECTORS_UNSPECIFIED),
++};
++
+ static void vhost_user_device_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
+ {
+     VHostUserDevicePCI *dev = VHOST_USER_TEST_DEVICE_PCI(vpci_dev);
+@@ -35,7 +40,14 @@ static void vhost_user_device_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp
+ 
+     /* Keep modern 64-bit BARs (2 slots) away from the shared memory BAR. */
+     vpci_dev->modern_mem_bar_idx = 2;
+-    vpci_dev->nvectors = 1;
++    if (vpci_dev->nvectors == DEV_NVECTORS_UNSPECIFIED) {
++        /*
++         * One vector for each queue and one for config changes. With a
++         * single vector Linux cannot use MSI-X and falls back to INTx. The
++         * device realize turns an unset num_vqs into one queue.
++         */
++        vpci_dev->nvectors = MAX(dev->vub.num_vqs, 1) + 1;
++    }
+     if (!qdev_realize(dev_state, BUS(&vpci_dev->bus), errp)) {
+         return;
+     }
+@@ -78,6 +90,7 @@ static void vhost_user_device_pci_class_init(ObjectClass *klass,
+ 
+     k->realize = vhost_user_device_pci_realize;
+     set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
++    device_class_set_props(dc, vhost_user_device_pci_properties);
+     pcidev_k->vendor_id = PCI_VENDOR_ID_REDHAT_QUMRANET;
+     pcidev_k->device_id = 0; /* Set by virtio-pci based on virtio id */
+     pcidev_k->revision = 0x00;

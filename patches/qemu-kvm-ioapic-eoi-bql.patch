@@ -1,0 +1,25 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Takes the BQL around the IO-APIC EOI broadcast of KVM_EXIT_IOAPIC_EOI, in QEMU 11.1.2.
+
+With a split irqchip (the microvm machine with KVM), QEMU emulates the IO-APIC, and KVM exits
+to QEMU when the guest acknowledges a level-triggered interrupt. kvm_arch_handle_exit runs
+without the BQL, so ioapic_eoi_broadcast reads s->irr and rewrites the redirection entry to
+clear its remote IRR bit while the main loop raises the same pin under the BQL in
+ioapic_set_irq. When the EOI reads s->irr before the main loop sets it, and the main loop sees
+the remote IRR bit before the EOI clears it, neither side delivers the interrupt: the line stays
+asserted and the interrupt is lost. A device on legacy INTx then stalls until something else
+services the IO-APIC. The HLT, TPR access and debug exits next to it take the BQL the same way.
+
+--- a/target/i386/kvm/kvm.c
++++ b/target/i386/kvm/kvm.c
+@@ -6584,7 +6584,9 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
+         ret = kvm_hv_handle_exit(cpu, &run->hyperv);
+         break;
+     case KVM_EXIT_IOAPIC_EOI:
++        bql_lock();
+         ioapic_eoi_broadcast(run->eoi.vector);
++        bql_unlock();
+         ret = 0;
+         break;
+     case KVM_EXIT_X86_BUS_LOCK:

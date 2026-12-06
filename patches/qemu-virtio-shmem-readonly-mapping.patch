@@ -1,0 +1,42 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Maps read-only VIRTIO Shared Memory mappings with PROT_READ and as read-only guest memory, in
+QEMU 11.1.2.
+
+For a VHOST_USER_BACKEND_SHMEM_MAP without VHOST_USER_FLAG_MAP_RW,
+virtio_shared_memory_mapping_new passed RAM_SHARED | RAM_READONLY_FD to
+memory_region_init_ram_from_fd. RAM_READONLY_FD only selects O_RDONLY for files that QEMU
+opens itself, and qemu_ram_alloc_from_fd with a given fd ignores it. file_ram_alloc derives the
+protection of qemu_ram_mmap from RAM_READONLY alone, so the fd was mapped
+PROT_READ | PROT_WRITE with MAP_SHARED, and mmap failed with EACCES for a file the back-end
+opened read-only. The map failed, and the back-end could only map files it had open for
+writing.
+
+RAM_READONLY makes file_ram_alloc map the fd PROT_READ, and memory_region_init_ram_from_fd
+sets mr->readonly from it, so no memory_region_set_readonly call is needed. kvm_mem_flags then
+registers the memory slot with KVM_MEM_READONLY, and a guest write to the mapping exits to
+QEMU as MMIO, where memory_access_is_direct refuses the read-only region and the write is
+dropped instead of faulting QEMU on the PROT_READ mapping. vhost_section skips read-only RAM,
+so these mappings never enter the memory table of the back-end.
+
+--- a/hw/virtio/virtio.c
++++ b/hw/virtio/virtio.c
+@@ -3204,10 +3204,16 @@ VirtioSharedMemoryMapping *virtio_shared_memory_mapping_new(uint8_t shmid,
+         return NULL;
+     }
+ 
+-    /* Determine RAM flags */
++    /*
++     * Determine RAM flags. RAM_READONLY maps the fd PROT_READ, which a
++     * read-only fd needs, and makes the region read-only, so KVM maps it as
++     * a KVM_MEM_READONLY slot and drops guest writes. RAM_READONLY_FD alone
++     * only applies to files QEMU opens itself, so the mapping stayed
++     * PROT_READ | PROT_WRITE and mmap() failed with EACCES.
++     */
+     ram_flags = RAM_SHARED;
+     if (!allow_write) {
+-        ram_flags |= RAM_READONLY_FD;
++        ram_flags |= RAM_READONLY | RAM_READONLY_FD;
+     }
+ 
+     /* Create the VirtioSharedMemoryMapping */

@@ -1,0 +1,216 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Gives vhost-user-fs-pci the VIRTIO Shared Memory Regions (the DAX window) of its back-end, in
+QEMU 11.1.2.
+
+vhost-user-test-device-pci asks a back-end with VHOST_USER_PROTOCOL_F_SHMEM for its shared
+memory regions and exposes them in a PCI BAR, and VHOST_USER_BACKEND_SHMEM_MAP then maps
+files into them. vhost-user-fs-pci never asked, so a virtio-fs back-end had no DAX window.
+
+The realize of vhost-user-fs now asks the back-end for its regions with
+vhost_get_shmem_config, checks that each size is a multiple of the host page size, creates
+each region with virtio_new_shmem_region and blocks migration while the device has one, as
+vhost-user-base does. The blocker is kept in vhost_dev.migration_blocker, so
+vhost_dev_cleanup removes it both on a failed realize and in unrealize. A back-end without
+VHOST_USER_PROTOCOL_F_SHMEM reports no region, and the device stays as it was.
+
+vhost-user-fs-pci moves the 64-bit modern BAR from BAR 4+5 to BAR 2+3 and puts the regions in
+a prefetchable 64-bit BAR 4+5 with a VIRTIO_PCI_CAP_SHARED_MEMORY_CFG capability for each,
+as vhost-user-test-device-pci does. BAR 1 stays the MSI-X BAR. With modern-pio-notify, which
+takes BAR 2, the layout stays as before and a back-end with shared memory regions fails the
+realize. A total size that is not a power of 2 fails the realize instead of the assertion in
+pci_register_bar.
+
+A failed vhost_dev_init freed fs->vhost_dev.vqs after vhost_dev_cleanup had cleared it and
+leaked the array; the realize now keeps the pointer, as unrealize does.
+
+--- a/hw/virtio/vhost-user-fs-pci.c
++++ b/hw/virtio/vhost-user-fs-pci.c
+@@ -17,9 +17,13 @@
+ #include "hw/virtio/virtio-pci.h"
+ #include "qom/object.h"
+ 
++/* BAR 4 and 5 hold the 64-bit BAR of the shared memory regions. */
++#define VIRTIO_DEVICE_PCI_SHMEM_BAR 4
++
+ struct VHostUserFSPCI {
+     VirtIOPCIProxy parent_obj;
+     VHostUserFS vdev;
++    MemoryRegion shmembar;
+ };
+ 
+ typedef struct VHostUserFSPCI VHostUserFSPCI;
+@@ -38,13 +42,64 @@ static void vhost_user_fs_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
+ {
+     VHostUserFSPCI *dev = VHOST_USER_FS_PCI(vpci_dev);
+     DeviceState *vdev = DEVICE(&dev->vdev);
++    VirtIODevice *virtio_dev = VIRTIO_DEVICE(vdev);
++    VirtioSharedMemory *shmem;
++    uint64_t offset = 0, shmem_size = 0;
+ 
+     if (vpci_dev->nvectors == DEV_NVECTORS_UNSPECIFIED) {
+         /* Also reserve config change and hiprio queue vectors */
+         vpci_dev->nvectors = dev->vdev.conf.num_request_queues + 2;
+     }
+ 
+-    qdev_realize(vdev, BUS(&vpci_dev->bus), errp);
++    /*
++     * Move the 64-bit modern BAR from 4+5 to 2+3, so 4+5 can hold the shared
++     * memory regions. BAR 1 stays the MSI-X BAR. The modern PIO notify BAR
++     * takes BAR 2, so with modern-pio-notify the layout stays as it was and
++     * shared memory regions are refused below.
++     */
++    if (!(vpci_dev->flags & VIRTIO_PCI_FLAG_MODERN_PIO_NOTIFY)) {
++        vpci_dev->modern_mem_bar_idx = 2;
++    }
++    if (!qdev_realize(vdev, BUS(&vpci_dev->bus), errp)) {
++        return;
++    }
++
++    QSIMPLEQ_FOREACH(shmem, &virtio_dev->shmem_list, entry) {
++        if (memory_region_size(&shmem->mr) > UINT64_MAX - shmem_size) {
++            error_setg(errp, "Total shared memory required overflow");
++            return;
++        }
++        shmem_size = shmem_size + memory_region_size(&shmem->mr);
++    }
++    if (!shmem_size) {
++        return;
++    }
++
++    if (vpci_dev->flags & VIRTIO_PCI_FLAG_MODERN_PIO_NOTIFY) {
++        error_setg(errp, "modern-pio-notify is not supported with shared "
++                   "memory regions due to PCI BAR layout limitations");
++        return;
++    }
++    if (!is_power_of_2(shmem_size)) {
++        error_setg(errp, "Total shared memory size 0x%" PRIx64 " must be a "
++                   "power of 2 to fit a PCI BAR", shmem_size);
++        return;
++    }
++
++    memory_region_init(&dev->shmembar, OBJECT(vpci_dev),
++                       "vhost-user-fs-pci-shmembar", shmem_size);
++    QSIMPLEQ_FOREACH(shmem, &virtio_dev->shmem_list, entry) {
++        memory_region_add_subregion(&dev->shmembar, offset, &shmem->mr);
++        virtio_pci_add_shm_cap(vpci_dev, VIRTIO_DEVICE_PCI_SHMEM_BAR,
++                               offset, memory_region_size(&shmem->mr),
++                               shmem->shmid);
++        offset = offset + memory_region_size(&shmem->mr);
++    }
++    pci_register_bar(&vpci_dev->pci_dev, VIRTIO_DEVICE_PCI_SHMEM_BAR,
++                     PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_PREFETCH |
++                     PCI_BASE_ADDRESS_MEM_TYPE_64,
++                     &dev->shmembar);
+ }
+ 
+ static void vhost_user_fs_pci_class_init(ObjectClass *klass, const void *data)
+--- a/hw/virtio/vhost-user-fs.c
++++ b/hw/virtio/vhost-user-fs.c
+@@ -24,6 +24,7 @@
+ #include "hw/virtio/vhost-user-fs.h"
+ #include "monitor/monitor.h"
+ #include "system/system.h"
++#include "migration/blocker.h"
+ 
+ static const int user_feature_bits[] = {
+     VIRTIO_F_VERSION_1,
+@@ -194,10 +195,63 @@ static bool vuf_guest_notifier_pending(VirtIODevice *vdev, int idx)
+     return vhost_virtqueue_pending(&fs->vhost_dev, idx);
+ }
+ 
++/*
++ * Creates the VIRTIO Shared Memory Regions (the DAX window) that the back-end
++ * reports. A back-end without VHOST_USER_PROTOCOL_F_SHMEM reports none.
++ */
++static int vuf_add_shmem_regions(VirtIODevice *vdev, VHostUserFS *fs,
++                                 Error **errp)
++{
++    uint64_t memory_sizes[VIRTIO_MAX_SHMEM_REGIONS];
++    int nregions, regions_processed = 0;
++    int i, ret;
++
++    ret = fs->vhost_dev.vhost_ops->vhost_get_shmem_config(&fs->vhost_dev,
++                                                          &nregions,
++                                                          memory_sizes, errp);
++    if (ret < 0) {
++        return ret;
++    }
++
++    for (i = 0; i < VIRTIO_MAX_SHMEM_REGIONS && regions_processed < nregions;
++         i++) {
++        if (!memory_sizes[i]) {
++            continue;
++        }
++        regions_processed++;
++
++        if (memory_sizes[i] % qemu_real_host_page_size() != 0) {
++            error_setg(errp, "Shared memory %d size must be a multiple of "
++                       "the host page size", i);
++            return -EINVAL;
++        }
++
++        /*
++         * The mappings of the regions live outside guest RAM and are not
++         * migrated. vhost_dev_cleanup() removes the blocker.
++         */
++        if (fs->vhost_dev.migration_blocker == NULL) {
++            error_setg(&fs->vhost_dev.migration_blocker,
++                       "Migration disabled: devices with VIRTIO Shared "
++                       "Memory Regions do not support migration yet.");
++            ret = migrate_add_blocker_normal(&fs->vhost_dev.migration_blocker,
++                                             errp);
++            if (ret < 0) {
++                return ret;
++            }
++        }
++
++        virtio_new_shmem_region(vdev, i, memory_sizes[i]);
++    }
++
++    return 0;
++}
++
+ static void vuf_device_realize(DeviceState *dev, Error **errp)
+ {
+     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+     VHostUserFS *fs = VHOST_USER_FS(dev);
++    struct vhost_virtqueue *vhost_vqs;
+     unsigned int i;
+     size_t len;
+     int ret;
+@@ -256,14 +310,24 @@ static void vuf_device_realize(DeviceState *dev, Error **errp)
+     /* 1 high prio queue, plus the number configured */
+     fs->vhost_dev.nvqs = 1 + fs->conf.num_request_queues;
+     fs->vhost_dev.vqs = g_new0(struct vhost_virtqueue, fs->vhost_dev.nvqs);
++    /* vhost_dev_cleanup() clears fs->vhost_dev, so keep the array to free. */
++    vhost_vqs = fs->vhost_dev.vqs;
+     ret = vhost_dev_init(&fs->vhost_dev, &fs->vhost_user,
+                          VHOST_BACKEND_TYPE_USER, 0, errp);
+     if (ret < 0) {
+         goto err_virtio;
+     }
+ 
++    ret = vuf_add_shmem_regions(vdev, fs, errp);
++    if (ret < 0) {
++        goto err_vhost_dev;
++    }
++
+     return;
+ 
++err_vhost_dev:
++    /* Also removes the migration blocker of the shared memory regions. */
++    vhost_dev_cleanup(&fs->vhost_dev);
+ err_virtio:
+     vhost_user_cleanup(&fs->vhost_user);
+     virtio_delete_queue(fs->hiprio_vq);
+@@ -272,7 +336,7 @@ err_virtio:
+     }
+     g_free(fs->req_vqs);
+     virtio_cleanup(vdev);
+-    g_free(fs->vhost_dev.vqs);
++    g_free(vhost_vqs);
+ }
+ 
+ static void vuf_device_unrealize(DeviceState *dev)

@@ -1,0 +1,45 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Commits the memory transaction of a VIRTIO Shared Memory map before replying to
+VHOST_USER_BACKEND_SHMEM_MAP, in QEMU 11.1.2.
+
+vhost_user_backend_handle_shmem_map added the mapping inside a memory transaction, sent the reply
+and committed the transaction only after it. The back-end took the reply as the mapping being in
+place and told the guest, so the guest could read the range before the commit had added it to the
+guest memory map and to the KVM memory slots. Such a read reached no RAM: with the voidport
+virtio-fs back-end, the first 8-byte load into each newly mapped 2 MiB range read 0xff bytes
+instead of file data, and a second read of the same range was correct.
+
+The reply is now sent after the commit, as for every other request the handler answers, so a
+successful reply means the guest sees the mapping. The commit notifies the vhost memory listener,
+which sends VHOST_USER_ADD_MEM_REG for a writable mapping to the same back-end and waits for its
+reply, so a back-end must serve its front-end channel while a thread of it waits for the map
+reply. A read-only mapping is read-only RAM, which vhost_section skips.
+
+--- a/hw/virtio/vhost-user.c
++++ b/hw/virtio/vhost-user.c
+@@ -2003,18 +2003,13 @@ vhost_user_backend_handle_shmem_map(struct vhost_dev *dev,
+     }
+ 
+ send_reply_commit:
+-    /* Send reply and commit after transaction started */
+-    if (hdr->flags & VHOST_USER_NEED_REPLY_MASK) {
+-        payload->u64 = !!ret;
+-        hdr->size = sizeof(payload->u64);
+-        if (!vhost_user_send_resp(ioc, hdr, payload, &local_err)) {
+-            error_report_err(local_err);
+-            memory_region_transaction_commit();
+-            return -EFAULT;
+-        }
+-    }
++    /*
++     * Commit before the reply, so the mapping is in the guest memory map (and
++     * in the KVM memory slots) by the time the back-end learns that it is
++     * mapped and tells the guest. Replying first let the guest read the range
++     * while it was still unmapped.
++     */
+     memory_region_transaction_commit();
+-    return 0;
+ 
+ send_reply:
+     if (hdr->flags & VHOST_USER_NEED_REPLY_MASK) {

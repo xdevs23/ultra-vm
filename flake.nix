@@ -41,14 +41,11 @@
       lib = nixpkgs.lib;
       systems = [ "x86_64-linux" ];
 
-      voidportVirtio = rec {
+      voidportVirtio = {
         socket = "voidport.sock";
         tag = "voidport-0";
         queues = 2;
-        numVqs = queues + 1;
         vqSize = 128;
-        virtioId = 26;
-        configSize = 40;
         daxWindow = 256 * 1024 * 1024;
       };
 
@@ -90,6 +87,16 @@
             };
 
           ftlproxyPackages = ftlproxy.legacyPackages.${system};
+
+          qemuPackage = ftlproxyPackages.qemu.overrideAttrs (old: {
+            patches = old.patches ++ [
+              ./patches/qemu-kvm-ioapic-eoi-bql.patch
+              ./patches/qemu-vhost-user-fs-dax-shmem.patch
+              ./patches/qemu-virtio-shmem-readonly-mapping.patch
+              ./patches/qemu-vhost-user-test-device-msix.patch
+              ./patches/qemu-vhost-user-shmem-map-reply-after-commit.patch
+            ];
+          });
           gpuSocket = "ftlproxy.sock";
           relayLauncher = lib.getExe' ftlproxyPackages.ftlproxy-relay-launcher "ftlproxy-relay-launcher";
 
@@ -169,6 +176,7 @@
                     isolatedVm = {
                       voidport = voidportPackage;
                       voidportTag = voidportVirtio.tag;
+                      qemu = qemuPackage;
                     };
                   }
                 ]
@@ -270,9 +278,8 @@
                     "@gpuDeviceConfig@" = "${ftlproxyPackages.lib.transportDeviceConfig gpuSocket}";
                     "@relayLauncher@" = relayLauncher;
                     "@voidportSocket@" = voidportVirtio.socket;
-                    "@voidportVirtioId@" = toString voidportVirtio.virtioId;
-                    "@voidportConfigSize@" = toString voidportVirtio.configSize;
-                    "@voidportNumVqs@" = toString voidportVirtio.numVqs;
+                    "@voidportTag@" = voidportVirtio.tag;
+                    "@voidportQueues@" = toString voidportVirtio.queues;
                     "@voidportVqSize@" = toString voidportVirtio.vqSize;
                   };
                 };
@@ -320,6 +327,7 @@
                 isolated-vm-file-server = fileServer;
                 isolated-vm-auxiliary = crates.auxiliary;
                 voidport = voidportPackage;
+                qemu = qemuPackage;
               };
             };
 

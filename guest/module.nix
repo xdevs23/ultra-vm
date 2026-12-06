@@ -497,6 +497,11 @@ in
       description = "Tag of the virtio device through which the VM mounts its namespace, as the host announces it.";
     };
 
+    qemu = lib.mkOption {
+      type = lib.types.package;
+      description = "QEMU build that runs the VM, with the vhost-user-fs-pci DAX window, MSI-X for vhost-user devices and the IO-APIC EOI locking that the VM relies on.";
+    };
+
     runtimeDir = lib.mkOption {
       type = lib.types.str;
       default = "/run/isolated-vm-host";
@@ -590,6 +595,8 @@ in
       extraArgsScript = "${extraArgsScript}";
 
       qemu = {
+        package = cfg.qemu;
+
         machineOpts = {
           accel = "kvm:tcg";
           acpi = "on";
