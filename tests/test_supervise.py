@@ -152,6 +152,7 @@ exit 1""")
                 ready, _, _ = select.select([starts, exited], [], [])
                 self.assertIn(starts, ready, "the supervisor exited before the broker started")
                 self.assertEqual(starts.readline(), b"started\n")
+            (self.vm / "handed-off").touch()
             vm_may_end.write(b"\n")
             self.assertEqual(supervisor.wait(), 0)
         self.assertFalse(self.vm.exists())
@@ -287,23 +288,57 @@ read -r _ < {self.never_written}""")
         self.assertFalse(self.qemu_saw.exists())
         self.assertTrue(self.vm.exists())
 
-    def test_a_voidport_keeper_that_ends_while_the_vm_runs_is_not_started_again(self):
+    def test_a_voidport_keeper_that_fails_while_the_vm_runs_stops_the_vm(self):
+        (self.vm / "qemu-args").write_text("-m\n512M\n")
+        keeper_may_fail = self.fifo("keeper-may-fail")
+        keeper_starts = self.base / "keeper-starts"
         keeper = self.voidport_keeper(after_binding=f"""
-echo started > {self.starts}
+echo started >> {keeper_starts}
+read -r _ < {keeper_may_fail}
 echo keeper-failure >&2
-exit 1""")
-        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server(),
+exit 3""")
+        service = self.stand_in("host-service", f"""
+echo started > {self.starts}
+read -r _ < {self.never_written}""")
+        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server(), service,
                                     voidport_keeper=keeper, stderr=subprocess.PIPE)
+        with open(self.starts, "r+b", buffering=0) as starts, \
+                open(self.vm_may_end, "r+b", buffering=0), \
+                open(keeper_may_fail, "r+b", buffering=0) as fail_keeper:
+            self.assertEqual(starts.readline(), b"started\n")
+            qemu = int((self.vm / "qemu.pid").read_text())
+            fail_keeper.write(b"\n")
+            self.assertTrue(self.exited(supervisor.pid),
+                            "the VM kept running without its voidport keeper")
+            self.assertEqual(supervisor.wait(), 3)
+        reported = supervisor.stderr.read()
+        self.assertIn(b"the voidport keeper exited with status 3", reported)
+        self.assertIn(b"keeper-failure", reported)
+        self.assertTrue(self.exited(qemu), "qemu outlived its failed voidport keeper")
+        self.assertEqual(keeper_starts.read_text(), "started\n",
+                         "the voidport keeper was started again")
+
+    def test_qemu_is_killed_before_the_processes_that_serve_it(self):
+        (self.vm / "qemu-args").write_text("-m\n512M\n")
+        service_pid = self.base / "service-pid"
+        service = self.stand_in("host-service", f"""
+echo "$$" > {service_pid}
+echo started > {self.starts}
+read -r _ < {self.never_written}""")
+        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server(), service)
         with open(self.starts, "r+b", buffering=0) as starts, \
                 open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
             self.assertEqual(starts.readline(), b"started\n")
-            reported = next(line for line in supervisor.stderr if b"voidport keeper" in line)
-            self.assertIn(b"the voidport keeper exited with status 1", reported)
-            self.assertEqual(supervisor.stderr.readline(), b"keeper-failure\n")
+            inherited = self.oom_score_adj("self")
+            self.assertEqual(self.oom_score_adj(supervisor.pid), inherited)
+            self.assertEqual(self.oom_score_adj(int((self.vm / "qemu.pid").read_text())), 500)
+            self.assertEqual(self.oom_score_adj(int(self.keeper_pid.read_text())), inherited)
+            self.assertEqual(self.oom_score_adj(int(service_pid.read_text())), inherited)
             vm_may_end.write(b"\n")
             self.assertEqual(supervisor.wait(), 0)
-            ready, _, _ = select.select([starts], [], [], 0)
-            self.assertEqual(ready, [], "the voidport keeper was started again")
+
+    def oom_score_adj(self, pid):
+        return int(Path(f"/proc/{pid}/oom_score_adj").read_text())
 
     def test_a_voidport_keeper_that_ends_cleanly_reports_no_failure(self):
         keeper = self.voidport_keeper(after_binding=f"""

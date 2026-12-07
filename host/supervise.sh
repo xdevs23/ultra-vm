@@ -25,6 +25,8 @@ VOIDPORT_KEEPER_PID=""
 GPU_RELAY_PID=""
 NAMESPACE_JOINED=""
 
+QEMU_OOM_SCORE_ADJ=500
+
 reap() {
   [ -n "$SERVICE_PID" ] && kill "$SERVICE_PID" 2>/dev/null || true
   [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
@@ -131,7 +133,11 @@ start_gpu_relay() {
 }
 [ -f "$VM_DIR/gpu-render-node" ] && start_gpu_relay
 
-@setpriv@ --pdeathsig=TERM "$RUNNER/bin/microvm-run" </dev/null >"$VM_DIR/serial.log" 2>&1 &
+(
+  echo "$QEMU_OOM_SCORE_ADJ" 2>/dev/null > /proc/self/oom_score_adj \
+    || echo "supervise: could not set oom_score_adj to $QEMU_OOM_SCORE_ADJ" >&3
+  exec @setpriv@ --pdeathsig=TERM "$RUNNER/bin/microvm-run" 3>&-
+) 3>&2 </dev/null >"$VM_DIR/serial.log" 2>&1 &
 QEMU_PID=$!
 
 is_qemu() {
@@ -220,8 +226,9 @@ while :; do
     "$VOIDPORT_KEEPER_PID")
       VOIDPORT_KEEPER_PID=""
       if [ "$STATUS" -ne 0 ]; then
-        echo "supervise: the voidport keeper exited with status $STATUS; the VM reaches its shares again at its next launch" >&2
+        echo "supervise: the voidport keeper exited with status $STATUS; stopping the VM, whose shares are gone" >&2
         tail -10 "$VM_DIR/voidport-keeper.log" >&2 2>/dev/null || true
+        exit "$STATUS"
       fi
       ;;
     "$GPU_RELAY_PID")

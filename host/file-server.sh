@@ -18,6 +18,8 @@ PACKAGE="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
 PORT_FIRST=1024
 PORT_LAST=1087
 
+SERVER_OOM_SCORE_ADJ=900
+
 LOCK_WAIT=60
 STOP_WAIT=10
 
@@ -129,8 +131,12 @@ stop_if_idle() {
 }
 
 detach() {
-  local log="$1"
+  local log="$1" oom_score_adj=""
   shift
+  if [ "$1" = --oom-score-adj ]; then
+    oom_score_adj="$2"
+    shift 2
+  fi
   (
     local fd
     cd /
@@ -140,6 +146,9 @@ detach() {
         eval "exec $fd>&-" 2>/dev/null || true
       fi
     done
+    if [ -n "$oom_score_adj" ] && ! echo "$oom_score_adj" 2>/dev/null > /proc/self/oom_score_adj; then
+      echo "isolated-vm-file-server: could not set oom_score_adj to $oom_score_adj" >&2
+    fi
     exec setsid "$@" >>"$log" 2>&1 </dev/null
   ) &
 }
@@ -154,7 +163,7 @@ root_tool() {
 
 launch_server() {
   local pid
-  detach "$LOG_FILE" env GLIBC_TUNABLES="glibc.malloc.arena_max=2" @voidportd@ --state "$STATE_FILE" --control-socket "$CONTROL_SOCK"
+  detach "$LOG_FILE" --oom-score-adj "$SERVER_OOM_SCORE_ADJ" env GLIBC_TUNABLES="glibc.malloc.arena_max=2" @voidportd@ --state "$STATE_FILE" --control-socket "$CONTROL_SOCK"
   pid=$!
   echo "$pid" > "$PID_FILE"
   for _ in $(seq 1 100); do

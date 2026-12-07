@@ -282,6 +282,12 @@ class FileServerTests(unittest.TestCase):
         self.assertIn("uid -> 0", shown)
         self.wait_for_tool_root(self.tool.parents[1])
 
+    def test_the_server_is_killed_before_any_vm_when_the_host_runs_out_of_memory(self):
+        result = self.join(self.new_vm())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        oom_score_adj = Path(f"/proc/{self.server_pid()}/oom_score_adj").read_text()
+        self.assertEqual(int(oom_score_adj), 900)
+
     def test_a_later_vm_reuses_the_server_and_its_port(self):
         first, second = self.new_vm(), self.new_vm()
         port = self.join(first).stdout.strip()
