@@ -31,11 +31,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796067326,
-        "narHash": "sha256-8uMLX1GSxXoym83WMIEe/EXBmAHjShayBkcmIvEBPDc=",
+        "lastModified": 1796606132,
+        "narHash": "sha256-/eHhBSYLBoCC4vKoKKgVrfWPNQJdhC7pPQ0LfGlzEUA=",
         "owner": "xdevs23",
         "repo": "ftlproxy",
-        "rev": "613068e56ecd925f7cff9ba5912a4faee4554b2b",
+        "rev": "9113b22b4df859ea809a31757751fa83d6be9adb",
         "type": "github"
       },
       "original": {
@@ -200,16 +200,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1796524303,
-        "narHash": "sha256-G7RRzgyeqDqMNDOrv0d3lj+YXfYcdpHzYgY6XHR1pqE=",
+        "lastModified": 1796609012,
+        "narHash": "sha256-sZ1ZZ50ciapSPScBQSctD+H+7qgsQoLgxhA2Oh3TKIg=",
         "owner": "xdevs23",
         "repo": "voidport",
-        "rev": "ff39a5d082109e919a4068d2705ac02d0a52e129",
+        "rev": "5a4cc786ce15685112a7316e197aeaf207a36a0e",
         "type": "github"
       },
       "original": {
         "owner": "xdevs23",
-        "ref": "v2.0.0-beta13",
+        "ref": "v2.0.0-beta14",
         "repo": "voidport",
         "type": "github"
       }

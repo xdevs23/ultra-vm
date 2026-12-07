@@ -11,7 +11,7 @@
     };
 
     voidport = {
-      url = "github:xdevs23/voidport/v2.0.0-beta13";
+      url = "github:xdevs23/voidport/v2.0.0-beta14";
       inputs.nixpkgs.follows = "nixpkgs-guest";
     };
 
@@ -94,7 +94,6 @@
               ./patches/qemu-vhost-user-fs-dax-shmem.patch
               ./patches/qemu-virtio-shmem-readonly-mapping.patch
               ./patches/qemu-vhost-user-test-device-msix.patch
-              ./patches/qemu-vhost-user-shmem-map-reply-after-commit.patch
             ];
           });
           gpuSocket = "ftlproxy.sock";
