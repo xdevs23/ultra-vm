@@ -11,7 +11,7 @@ use isolated_vm_service::proto::{
 };
 use isolated_vm_service::session::{self, guest::Session};
 use isolated_vm_service::space::Volume;
-use isolated_vm_service::victim::{self, Protection};
+use isolated_vm_service::victim::{self, Protection, StoppedJob};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -179,17 +179,24 @@ impl commands::Guest for ThisGuest {
         publish(status)
     }
 
-    fn stop_largest_process(&self) -> Reply {
+    fn inspect_stoppable(&self) -> Reply {
         let Some(protection) = &self.protection else {
             return Reply::Failed("the processes to protect are not configured".into());
         };
-        match victim::stop_largest(protection) {
-            Ok(Some(stopped)) => {
-                log!("stopped {stopped}, as the host is running out of memory");
-                Reply::Stopped(stopped)
-            }
+        match victim::heaviest_stoppable_job(protection) {
+            Ok(job) => Reply::Stoppable(job),
+            Err(error) => Reply::Failed(format!("cannot list the processes: {error}")),
+        }
+    }
+
+    fn stop_largest_job(&self) -> Reply {
+        let Some(protection) = &self.protection else {
+            return Reply::Failed("the processes to protect are not configured".into());
+        };
+        match victim::stop_heaviest_job(protection) {
+            Ok(Some(job)) => stopped_job(job),
             Ok(None) => Reply::NothingToStop,
-            Err(error) => Reply::Failed(error.to_string()),
+            Err(error) => Reply::Failed(format!("cannot list the processes: {error}")),
         }
     }
 
@@ -197,7 +204,6 @@ impl commands::Guest for ThisGuest {
         Reply::Measured(GuestUse {
             store: store_volume(),
             in_memory: memory_files::read().map(|mounts| memory_files::total(&mounts)),
-            largest_stoppable: self.protection.as_ref().and_then(victim::largest_stoppable),
         })
     }
 
@@ -218,6 +224,32 @@ impl commands::Guest for ThisGuest {
             Ok(()) => Reply::Done,
             Err(refusal) => Reply::Failed(refusal.to_string()),
         }
+    }
+}
+
+fn stopped_job(job: StoppedJob) -> Reply {
+    for stopped in &job.stopped {
+        log!("stopped {stopped}, as the host is running out of memory");
+    }
+    for missed in &job.missed {
+        log!("did not stop {}: {}", missed.process, missed.failure);
+    }
+    if let Some(error) = &job.unswept {
+        log!("cannot look for processes the stopped job forked while it was stopped: {error}");
+    }
+    if !job.stopped.is_empty() {
+        return Reply::Stopped(job.stopped);
+    }
+    match job
+        .missed
+        .iter()
+        .find(|missed| missed.failure.left_it_running())
+    {
+        Some(missed) => Reply::Failed(format!(
+            "cannot stop {}: {}",
+            missed.process, missed.failure
+        )),
+        None => Reply::NothingToStop,
     }
 }
 

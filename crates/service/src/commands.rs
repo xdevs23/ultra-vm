@@ -11,7 +11,8 @@ pub trait Guest {
     fn deliver_cpu_report(&self, report: &CpuReport) -> Reply;
     fn deliver_rescue_report(&self, report: &RescueReport) -> Reply;
     fn publish(&self, status: &Status) -> Reply;
-    fn stop_largest_process(&self) -> Reply;
+    fn inspect_stoppable(&self) -> Reply;
+    fn stop_largest_job(&self) -> Reply;
     fn measure(&self) -> Reply;
     fn deliver_storage_report(&self, report: &StorageReport) -> Reply;
     fn clean(&self, cleanup: Cleanup) -> Reply;
@@ -37,7 +38,8 @@ impl<G: Guest> Commands<G> {
                 Ok(Command::Report(report)) => self.guest.deliver_memory_report(&report),
                 Ok(Command::CpuReport(report)) => self.guest.deliver_cpu_report(&report),
                 Ok(Command::Status(status)) => self.guest.publish(&status),
-                Ok(Command::StopLargestProcess) => self.guest.stop_largest_process(),
+                Ok(Command::InspectStoppable) => self.guest.inspect_stoppable(),
+                Ok(Command::StopLargestJob) => self.guest.stop_largest_job(),
                 Ok(Command::RescueReport(report)) => self.guest.deliver_rescue_report(&report),
                 Ok(Command::Measure) => self.guest.measure(),
                 Ok(Command::StorageReport(report)) => self.guest.deliver_storage_report(&report),
@@ -65,7 +67,7 @@ impl<G: Guest> Commands<G> {
 mod tests {
     use super::*;
     use crate::memory::Memory;
-    use crate::processes::Resident;
+    use crate::processes::{JobSummary, Resident};
     use crate::proto::{Pressure, ReleaseState, VmShare};
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -100,7 +102,11 @@ mod tests {
             Reply::Release(1)
         }
 
-        fn stop_largest_process(&self) -> Reply {
+        fn inspect_stoppable(&self) -> Reply {
+            Reply::Stoppable(None)
+        }
+
+        fn stop_largest_job(&self) -> Reply {
             Reply::NothingToStop
         }
 
@@ -173,7 +179,11 @@ mod tests {
             Reply::Done
         }
 
-        fn stop_largest_process(&self) -> Reply {
+        fn inspect_stoppable(&self) -> Reply {
+            Reply::Stoppable(None)
+        }
+
+        fn stop_largest_job(&self) -> Reply {
             Reply::NothingToStop
         }
 
@@ -240,13 +250,16 @@ mod tests {
             Reply::Done
         }
 
-        fn stop_largest_process(&self) -> Reply {
-            Reply::Stopped(Resident {
-                pid: 42,
-                binary: Some("/nix/store/cc/bin/cc".into()),
-                name: Some("cc".into()),
-                resident: 3 << 30,
-            })
+        fn inspect_stoppable(&self) -> Reply {
+            Reply::Stoppable(Some(JobSummary {
+                total_resident: 4 << 30,
+                process_count: 2,
+                largest: cc(),
+            }))
+        }
+
+        fn stop_largest_job(&self) -> Reply {
+            Reply::Stopped(vec![cc(), make()])
         }
 
         fn measure(&self) -> Reply {
@@ -262,20 +275,46 @@ mod tests {
         }
     }
 
+    fn cc() -> Resident {
+        Resident {
+            pid: 42,
+            binary: Some("/nix/store/cc/bin/cc".into()),
+            name: Some("cc".into()),
+            resident: 3 << 30,
+        }
+    }
+
+    fn make() -> Resident {
+        Resident {
+            pid: 41,
+            binary: Some("/nix/store/make/bin/make".into()),
+            name: Some("make".into()),
+            resident: 1 << 30,
+        }
+    }
+
     #[test]
-    fn the_stopped_process_reaches_the_host() {
+    fn every_stopped_process_of_the_job_reaches_the_host() {
         let mut host = connect(&Arc::new(Commands::new(StopsOne)));
-        let Reply::Stopped(stopped) = ask(&mut host, &Command::StopLargestProcess) else {
-            panic!("the guest did not report a stopped process");
+        let Reply::Stopped(stopped) = ask(&mut host, &Command::StopLargestJob) else {
+            panic!("the guest did not report a stopped job");
         };
+        assert_eq!(stopped, vec![cc(), make()]);
         assert_eq!(
-            stopped.to_string(),
+            stopped[0].to_string(),
             "/nix/store/cc/bin/cc (pid 42, 3072 MiB resident)"
         );
-        assert_eq!(
-            stopped.binary.as_deref(),
-            Some("/nix/store/cc/bin/cc".as_ref())
-        );
+    }
+
+    #[test]
+    fn the_heaviest_stoppable_job_reaches_the_host() {
+        let mut host = connect(&Arc::new(Commands::new(StopsOne)));
+        let Reply::Stoppable(Some(job)) = ask(&mut host, &Command::InspectStoppable) else {
+            panic!("the guest did not report a stoppable job");
+        };
+        assert_eq!(job.total_resident, 4 << 30);
+        assert_eq!(job.process_count, 2);
+        assert_eq!(job.largest, cc());
     }
 
     struct TakesRescueReports(Mutex<Sender<RescueReport>>);
@@ -302,7 +341,11 @@ mod tests {
             Reply::Done
         }
 
-        fn stop_largest_process(&self) -> Reply {
+        fn inspect_stoppable(&self) -> Reply {
+            Reply::Stoppable(None)
+        }
+
+        fn stop_largest_job(&self) -> Reply {
             Reply::NothingToStop
         }
 

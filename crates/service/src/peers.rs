@@ -1,36 +1,29 @@
 use crate::host;
 use crate::proto::Rank;
 use crate::space::HostDisks;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::cmp::Reverse;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const STOPPABLE: &str = "stoppable.json";
-
-#[derive(Serialize, Deserialize)]
-struct Stoppable {
-    resident: i64,
-}
-
 #[derive(Deserialize)]
-struct Entry {
-    id: String,
+pub(crate) struct Entry {
+    pub(crate) id: String,
     #[serde(default)]
     name: String,
     #[serde(rename = "vmDir")]
-    vm_dir: PathBuf,
+    pub(crate) vm_dir: PathBuf,
     #[serde(default)]
     project: Option<PathBuf>,
 }
 
 impl Entry {
-    fn read(path: &Path) -> Option<Self> {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
         serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
     }
 
-    fn runs_session(&self) -> bool {
+    pub(crate) fn runs_session(&self) -> bool {
         self.name.is_empty()
     }
 
@@ -38,13 +31,12 @@ impl Entry {
         let pid = fs::read_to_string(self.vm_dir.join("qemu.pid")).ok()?;
         host::resident_bytes(pid.trim().parse().ok()?)
     }
+}
 
-    fn largest_stoppable(&self) -> Option<i64> {
-        let text = fs::read_to_string(self.vm_dir.join(STOPPABLE)).ok()?;
-        serde_json::from_str::<Stoppable>(&text)
-            .ok()
-            .map(|stoppable| stoppable.resident)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Session,
+    Auxiliary,
 }
 
 pub struct Peers {
@@ -56,8 +48,22 @@ impl Peers {
         Peers { entry }
     }
 
+    pub fn role(&self) -> Option<Role> {
+        Entry::read(&self.entry).map(|entry| {
+            if entry.runs_session() {
+                Role::Session
+            } else {
+                Role::Auxiliary
+            }
+        })
+    }
+
     pub fn runs_session(&self) -> bool {
-        Entry::read(&self.entry).is_some_and(|entry| entry.runs_session())
+        self.role() == Some(Role::Session)
+    }
+
+    pub fn vm_id(&self) -> Option<String> {
+        Entry::read(&self.entry).map(|entry| entry.id)
     }
 
     pub fn disks(&self) -> HostDisks {
@@ -71,47 +77,13 @@ impl Peers {
     }
 
     fn running(&self) -> Option<Vec<Entry>> {
-        let files = fs::read_dir(self.entry.parent()?).ok()?;
         Some(
-            files
-                .flatten()
-                .filter(|file| file.path().extension().is_some_and(|e| e == "json"))
-                .filter_map(|file| Entry::read(&file.path()))
-                .filter(Entry::runs_session)
+            sessions(self.entry.parent()?)
+                .ok()?
+                .into_iter()
                 .filter(|entry| entry.resident().is_some())
                 .collect(),
         )
-    }
-
-    pub fn publish_largest_stoppable(&self, resident: Option<u64>) -> io::Result<()> {
-        let entry = Entry::read(&self.entry)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no registry entry"))?;
-        let path = entry.vm_dir.join(STOPPABLE);
-        let Some(resident) = resident.and_then(|resident| i64::try_from(resident).ok()) else {
-            return fs::remove_file(&path).or_else(|error| match error.kind() {
-                io::ErrorKind::NotFound => Ok(()),
-                _ => Err(error),
-            });
-        };
-        let partial = path.with_extension("partial");
-        fs::write(&partial, serde_json::to_vec(&Stoppable { resident })?)?;
-        fs::rename(&partial, &path)
-    }
-
-    pub fn stops_for_the_host(&self) -> bool {
-        let Some(me) = Entry::read(&self.entry) else {
-            return false;
-        };
-        let vms: Vec<(String, i64)> = self
-            .running()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|entry| {
-                let resident = entry.largest_stoppable()?;
-                Some((entry.id, resident))
-            })
-            .collect();
-        ranking(&vms).first() == Some(&me.id.as_str())
     }
 
     pub fn rank(&self) -> Option<Rank> {
@@ -128,6 +100,15 @@ impl Peers {
             of: ranked.len(),
         })
     }
+}
+
+pub(crate) fn sessions(registry: &Path) -> io::Result<Vec<Entry>> {
+    Ok(fs::read_dir(registry)?
+        .flatten()
+        .filter(|file| file.path().extension().is_some_and(|e| e == "json"))
+        .filter_map(|file| Entry::read(&file.path()))
+        .filter(Entry::runs_session)
+        .collect())
 }
 
 fn ranking(vms: &[(String, i64)]) -> Vec<&str> {
@@ -197,31 +178,22 @@ mod tests {
     }
 
     #[test]
-    fn a_vm_without_a_recorded_qemu_is_never_the_largest() {
+    fn a_vm_has_no_role_until_the_launcher_has_written_its_entry() {
         let registry = registry();
-        let me = register(&registry, "a", "", None);
-        assert!(!Peers::new(me).is_largest());
+        let entry = registry.join("a.json");
+        fs::write(&entry, "").unwrap();
+        assert_eq!(Peers::new(entry.clone()).role(), None);
+        let written = register(&registry, "a", "", None);
+        assert_eq!(written, entry);
+        assert_eq!(Peers::new(entry).role(), Some(Role::Session));
         fs::remove_dir_all(registry).unwrap();
     }
 
     #[test]
-    fn the_vm_with_the_largest_stoppable_process_stops_it_whatever_qemu_holds() {
+    fn a_vm_without_a_recorded_qemu_is_never_the_largest() {
         let registry = registry();
-        let holds_most = register(&registry, "a", "", Some(std::process::id()));
-        let grows = register(&registry, "b", "", Some(std::process::id()));
-        let silent = register(&registry, "c", "", Some(std::process::id()));
-        Peers::new(holds_most.clone())
-            .publish_largest_stoppable(Some(500 << 20))
-            .unwrap();
-        Peers::new(grows.clone())
-            .publish_largest_stoppable(Some(2100 << 20))
-            .unwrap();
-        Peers::new(silent.clone())
-            .publish_largest_stoppable(None)
-            .unwrap();
-        assert!(Peers::new(grows).stops_for_the_host());
-        assert!(!Peers::new(holds_most).stops_for_the_host());
-        assert!(!Peers::new(silent).stops_for_the_host());
+        let me = register(&registry, "a", "", None);
+        assert!(!Peers::new(me).is_largest());
         fs::remove_dir_all(registry).unwrap();
     }
 }

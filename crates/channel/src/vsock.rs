@@ -1,11 +1,14 @@
+use nix::errno::Errno;
+use nix::fcntl::{fcntl, FcntlArg, OFlag};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::socket::{
-    accept4, bind, connect, getpeername, listen, setsockopt, shutdown, socket, sockopt,
+    accept4, bind, connect, getpeername, getsockopt, listen, setsockopt, shutdown, socket, sockopt,
     AddressFamily, Backlog, Shutdown, SockFlag, SockType, VsockAddr,
 };
 use nix::sys::time::TimeVal;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const CID_HOST: u32 = 2;
 pub const CID_ANY: u32 = u32::MAX;
@@ -23,6 +26,24 @@ impl Stream {
             None,
         )?;
         connect(fd.as_raw_fd(), &VsockAddr::new(cid, port))?;
+        Ok(Self { fd })
+    }
+
+    pub fn connect_within(cid: u32, port: u32, within: Duration) -> io::Result<Self> {
+        let by = Instant::now() + within;
+        let fd = socket(
+            AddressFamily::Vsock,
+            SockType::Stream,
+            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+            None,
+        )?;
+        match connect(fd.as_raw_fd(), &VsockAddr::new(cid, port)) {
+            Ok(()) => {}
+            Err(Errno::EINPROGRESS) => wait_to_connect(&fd, by)?,
+            Err(errno) => return Err(errno.into()),
+        }
+        let flags = OFlag::from_bits_truncate(fcntl(&fd, FcntlArg::F_GETFL)?);
+        fcntl(&fd, FcntlArg::F_SETFL(flags - OFlag::O_NONBLOCK))?;
         Ok(Self { fd })
     }
 
@@ -55,6 +76,30 @@ impl Stream {
 
     pub fn hang_up(&self) -> io::Result<()> {
         Ok(shutdown(self.fd.as_raw_fd(), Shutdown::Both)?)
+    }
+}
+
+fn wait_to_connect(fd: &OwnedFd, by: Instant) -> io::Result<()> {
+    loop {
+        let left = by.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the connection was not taken in time",
+            ));
+        }
+        let rounded_up = left.saturating_add(Duration::from_nanos(999_999));
+        let timeout = PollTimeout::try_from(rounded_up).unwrap_or(PollTimeout::MAX);
+        let mut ready = [PollFd::new(fd.as_fd(), PollFlags::POLLOUT)];
+        match poll(&mut ready, timeout) {
+            Ok(0) | Err(Errno::EINTR) => {}
+            Ok(_) => break,
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    match getsockopt(fd, sockopt::SocketError)? {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code)),
     }
 }
 

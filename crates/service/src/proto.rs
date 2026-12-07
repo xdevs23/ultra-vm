@@ -1,7 +1,7 @@
 use crate::cpu::{Load, Usage};
 use crate::memory::Memory;
 use crate::pressure::Stall;
-use crate::processes::Resident;
+use crate::processes::{JobSummary, Resident};
 use crate::space::{Space, SpaceVolume, Volume};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -14,7 +14,8 @@ pub enum Command {
     Report(Report),
     CpuReport(CpuReport),
     Status(Box<Status>),
-    StopLargestProcess,
+    InspectStoppable,
+    StopLargestJob,
     RescueReport(RescueReport),
     Measure,
     StorageReport(StorageReport),
@@ -155,7 +156,6 @@ pub struct CleanupReport {
 pub struct GuestUse {
     pub store: Option<Volume>,
     pub in_memory: Option<u64>,
-    pub largest_stoppable: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,7 +221,8 @@ pub enum Reply {
     Done,
     Failed(String),
     Release(u64),
-    Stopped(Resident),
+    Stoppable(Option<JobSummary>),
+    Stopped(Vec<Resident>),
     NothingToStop,
     Measured(GuestUse),
 }
@@ -296,7 +297,6 @@ mod tests {
         let measured = GuestUse {
             store: Some(volume()),
             in_memory: Some(7),
-            largest_stoppable: Some(3),
         };
         let Reply::Measured(received) = framed(&Reply::Measured(measured.clone())) else {
             panic!("the measurement arrived as another reply");

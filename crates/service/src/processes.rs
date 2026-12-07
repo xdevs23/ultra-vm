@@ -13,6 +13,14 @@ pub struct Resident {
     pub resident: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobSummary {
+    pub total_resident: u64,
+    pub process_count: usize,
+    pub largest: Resident,
+}
+
 impl fmt::Display for Resident {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

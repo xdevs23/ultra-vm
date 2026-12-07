@@ -62,6 +62,7 @@ impl<P: Send + 'static> Reclaimer<P> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
     use vm_channel::frame;
 
     struct Pairs(Sender<UnixStream>);
@@ -69,7 +70,11 @@ mod tests {
     impl Dial for Pairs {
         type Stream = UnixStream;
 
-        fn dial(&self) -> io::Result<UnixStream> {
+        fn timeout(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+
+        fn dial(&self, _within: Duration) -> io::Result<UnixStream> {
             let (host, guest) = UnixStream::pair()?;
             self.0.send(guest).map_err(io::Error::other)?;
             Ok(host)

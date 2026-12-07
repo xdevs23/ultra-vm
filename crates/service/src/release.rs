@@ -21,19 +21,15 @@ pub enum Requester {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Settled {
-    Returned,
-    Finished {
-        requester: Requester,
-        before: i64,
-        after: i64,
-    },
+pub struct Finished {
+    pub requester: Requester,
+    pub before: i64,
+    pub after: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
-    Returning { target: Option<i64> },
-    Dropping,
+    Dropping { inflated_to: Option<i64> },
     Measuring { after: i64 },
     Inflating { target: i64 },
 }
@@ -71,9 +67,9 @@ impl Releases {
 
     pub fn target(&self) -> Option<i64> {
         match self.stage()? {
-            Stage::Returning { target } => target,
+            Stage::Dropping { inflated_to } => inflated_to,
             Stage::Inflating { target } => Some(target),
-            Stage::Dropping | Stage::Measuring { .. } => None,
+            Stage::Measuring { .. } => None,
         }
     }
 
@@ -88,25 +84,31 @@ impl Releases {
         self.pending = Some(Pending {
             requester: Requester::Session(id),
             before,
-            stage: Stage::Dropping,
+            stage: Stage::Dropping { inflated_to: None },
             deadline: None,
         });
         true
     }
 
-    pub fn rescue(&mut self, stopped: Resident, before: i64, target: Option<i64>, now: Instant) {
+    pub fn rescue(
+        &mut self,
+        stopped: Vec<Resident>,
+        before: i64,
+        inflated_to: Option<i64>,
+        now: Instant,
+    ) {
         let (rescued, before) = match self.pending.take() {
             Some(Pending {
                 requester: Requester::Rescue(mut rescued),
                 before: first,
                 ..
             }) => {
-                rescued.stopped.push(stopped);
+                rescued.stopped.extend(stopped);
                 (rescued, first)
             }
             Some(_) | None => (
                 Rescued {
-                    stopped: vec![stopped],
+                    stopped,
                     started: now,
                 },
                 before,
@@ -115,14 +117,14 @@ impl Releases {
         self.pending = Some(Pending {
             requester: Requester::Rescue(rescued),
             before,
-            stage: Stage::Returning { target },
-            deadline: Some(now + SETTLE_WITHIN),
+            stage: Stage::Dropping { inflated_to },
+            deadline: None,
         });
     }
 
     pub fn dropped(&mut self, after: i64, now: Instant) {
         if let Some(pending) = &mut self.pending {
-            if pending.stage == Stage::Dropping {
+            if let Stage::Dropping { .. } = pending.stage {
                 pending.stage = Stage::Measuring { after };
                 pending.deadline = Some(now + SETTLE_WITHIN);
             }
@@ -135,7 +137,7 @@ impl Releases {
         }
     }
 
-    pub fn finish(&mut self, resident: i64) -> Option<Settled> {
+    pub fn finish(&mut self, resident: i64) -> Option<Finished> {
         let pending = self.pending.take()?;
         if let Requester::Session(id) = pending.requester {
             self.last = Some(Released {
@@ -144,33 +146,21 @@ impl Releases {
                 after: resident,
             });
         }
-        Some(Settled::Finished {
+        Some(Finished {
             requester: pending.requester,
             before: pending.before,
             after: resident,
         })
     }
 
-    pub fn settle(&mut self, actual: Option<i64>, resident: i64, now: Instant) -> Option<Settled> {
-        let pending = self.pending.as_mut()?;
+    pub fn settle(&mut self, actual: Option<i64>, resident: i64, now: Instant) -> Option<Finished> {
+        let pending = self.pending.as_ref()?;
         let reached = match (pending.stage, actual) {
-            (
-                Stage::Returning {
-                    target: Some(target),
-                }
-                | Stage::Inflating { target },
-                Some(actual),
-            ) => actual <= target + REACHED_WITHIN,
-            (Stage::Returning { target: None }, _) => true,
+            (Stage::Inflating { target }, Some(actual)) => actual <= target + REACHED_WITHIN,
             _ => false,
         };
         if !reached && pending.deadline.is_none_or(|deadline| now < deadline) {
             return None;
-        }
-        if let Stage::Returning { .. } = pending.stage {
-            pending.stage = Stage::Dropping;
-            pending.deadline = None;
-            return Some(Settled::Returned);
         }
         self.finish(resident)
     }
@@ -182,8 +172,8 @@ mod tests {
 
     const GIB: i64 = 1 << 30;
 
-    fn finished(requester: Requester, before: i64, after: i64) -> Option<Settled> {
-        Some(Settled::Finished {
+    fn finished(requester: Requester, before: i64, after: i64) -> Option<Finished> {
+        Some(Finished {
             requester,
             before,
             after,
@@ -205,7 +195,10 @@ mod tests {
         let mut releases = Releases::default();
         assert!(releases.take_up(7, 10 * GIB));
         assert_eq!(releases.state().pending, Some(7));
-        assert_eq!(releases.stage(), Some(Stage::Dropping));
+        assert_eq!(
+            releases.stage(),
+            Some(Stage::Dropping { inflated_to: None })
+        );
         releases.dropped(100, now);
         assert_eq!(releases.stage(), Some(Stage::Measuring { after: 100 }));
         assert_eq!(
@@ -271,59 +264,63 @@ mod tests {
         assert!(releases.take_up(7, 10 * GIB));
         let settled = releases.settle(None, 10 * GIB, now + SETTLE_WITHIN * 10);
         assert_eq!(settled, None);
-        assert_eq!(releases.stage(), Some(Stage::Dropping));
+        assert_eq!(
+            releases.stage(),
+            Some(Stage::Dropping { inflated_to: None })
+        );
         assert!(!releases.state().is_new(7));
     }
 
     #[test]
-    fn a_rescue_returns_the_stopped_memory_before_it_drops_the_caches() {
+    fn a_rescue_drops_the_caches_at_once_while_the_balloon_inflates() {
         let now = Instant::now();
         let mut releases = Releases::default();
-        releases.rescue(stopped(42), 20 * GIB, Some(30 * GIB), now);
-        let inflating = releases.settle(Some(31 * GIB), 19 * GIB, now + Duration::from_secs(1));
-        assert_eq!(inflating, None);
-        let returned = releases.settle(Some(30 * GIB), 18 * GIB, now + Duration::from_secs(2));
-        assert_eq!(returned, Some(Settled::Returned));
-        assert_eq!(releases.stage(), Some(Stage::Dropping));
-        releases.dropped(100, now + Duration::from_secs(3));
+        releases.rescue(vec![stopped(42)], 20 * GIB, Some(30 * GIB), now);
+        assert_eq!(
+            releases.stage(),
+            Some(Stage::Dropping {
+                inflated_to: Some(30 * GIB)
+            })
+        );
+        assert_eq!(releases.target(), Some(30 * GIB));
+        assert_eq!(
+            releases.settle(Some(30 * GIB), 18 * GIB, now + SETTLE_WITHIN * 10),
+            None
+        );
+        releases.dropped(100, now + Duration::from_secs(1));
+        assert_eq!(releases.stage(), Some(Stage::Measuring { after: 100 }));
         releases.inflate(29 * GIB);
         let rescued = Rescued {
             stopped: vec![stopped(42)],
             started: now,
         };
         assert_eq!(
-            releases.settle(Some(29 * GIB), 17 * GIB, now + Duration::from_secs(4)),
+            releases.settle(Some(29 * GIB), 17 * GIB, now + Duration::from_secs(2)),
             finished(Requester::Rescue(rescued), 20 * GIB, 17 * GIB)
         );
     }
 
     #[test]
-    fn a_rescue_without_an_inflation_goes_straight_to_the_cache_drop() {
-        let now = Instant::now();
-        let mut releases = Releases::default();
-        releases.rescue(stopped(42), 20 * GIB, None, now);
-        assert_eq!(
-            releases.settle(None, 20 * GIB, now),
-            Some(Settled::Returned)
-        );
-    }
-
-    #[test]
-    fn a_second_stop_starts_the_rescue_over_and_joins_its_report() {
+    fn a_second_stop_drops_the_caches_again_and_joins_the_report() {
         let now = Instant::now();
         let later = now + Duration::from_secs(5);
         let mut releases = Releases::default();
-        releases.rescue(stopped(42), 20 * GIB, Some(30 * GIB), now);
-        let _returned = releases.settle(Some(30 * GIB), 18 * GIB, now);
-        releases.rescue(stopped(43), 19 * GIB, Some(29 * GIB), later);
+        releases.rescue(vec![stopped(42)], 20 * GIB, Some(30 * GIB), now);
+        releases.dropped(100, now);
+        releases.rescue(
+            vec![stopped(43), stopped(44)],
+            19 * GIB,
+            Some(29 * GIB),
+            later,
+        );
         assert_eq!(
             releases.stage(),
-            Some(Stage::Returning {
-                target: Some(29 * GIB)
+            Some(Stage::Dropping {
+                inflated_to: Some(29 * GIB)
             })
         );
         let rescued = Rescued {
-            stopped: vec![stopped(42), stopped(43)],
+            stopped: vec![stopped(42), stopped(43), stopped(44)],
             started: now,
         };
         assert_eq!(
@@ -337,7 +334,7 @@ mod tests {
         let now = Instant::now();
         let mut releases = Releases::default();
         assert!(releases.take_up(7, 10 * GIB));
-        releases.rescue(stopped(42), 10 * GIB, Some(30 * GIB), now);
+        releases.rescue(vec![stopped(42)], 10 * GIB, Some(30 * GIB), now);
         let state = releases.state();
         assert_eq!(state.pending, None);
         assert!(state.is_new(7));

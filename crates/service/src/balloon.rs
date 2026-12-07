@@ -115,16 +115,52 @@ impl Balloon {
     pub fn give_back(&mut self, qmp: &mut Qmp, amount: i64, below: Option<i64>) -> Option<i64> {
         let current = self.actual(qmp)?;
         let base = below.map_or(current, |below| below.min(current));
-        let target = (base - amount).max(self.config.headroom * 2);
+        let floor = self.config.headroom * 2;
+        let guest_used = guest_stats(qmp).map(|stats| self.guest_used(&stats, current));
+        let target = match guest_used {
+            Some(used) => (used + self.config.headroom).max(floor),
+            None => (base - amount).max(floor),
+        };
         if target >= current {
             return None;
         }
-        log!(
-            "balloon: inflating by {} MiB to take back the memory of a process stopped for the host",
-            (current - target) / MIB
-        );
+        match guest_used {
+            Some(used) => log!(
+                "balloon: inflating by {} MiB toward the {} MiB the guest uses, after a job was stopped for the host",
+                (current - target) / MIB,
+                used / MIB
+            ),
+            None => log!(
+                "balloon: inflating by {} MiB to take back the memory of a job stopped for the host",
+                (current - target) / MIB
+            ),
+        }
         self.set(qmp, target);
         Some(target)
+    }
+
+    pub fn trim_to_guest_use(&mut self, qmp: &mut Qmp) {
+        let Some(stats) = guest_stats(qmp) else {
+            return;
+        };
+        let Some(current) = self.actual(qmp) else {
+            return;
+        };
+        let headroom = self.config.headroom;
+        let target = (self.guest_used(&stats, current) + headroom).max(headroom * 2);
+        if current - target < MIN_STEP {
+            return;
+        }
+        let Some(gap) = self.gap(&stats, current) else {
+            return;
+        };
+        log!(
+            "balloon: trimming {} MiB for the host, down to what the guest uses ({} MiB) and {} MiB of headroom",
+            (current - target) / MIB,
+            gap.guest_used / MIB,
+            headroom / MIB
+        );
+        self.inflate(qmp, target, current - target, &gap);
     }
 
     pub fn release(&mut self, qmp: &mut Qmp, after: i64, requester: &Requester) -> Release {
@@ -139,7 +175,7 @@ impl Balloon {
         };
         let basis = stats.available.unwrap_or(stats.free);
         let slack = basis - self.config.headroom;
-        let Some(gap) = self.gap(&stats, current, basis) else {
+        let Some(gap) = self.gap(&stats, current) else {
             return Release::Nothing;
         };
         let step = gap.resident_slack.min(slack).min(MAX_STEP);
@@ -157,17 +193,22 @@ impl Balloon {
                 log!("balloon: releasing {releasing} MiB of a {gap_mib} MiB gap, as the session asked")
             }
             Requester::Rescue(_) => log!(
-                "balloon: releasing {releasing} MiB of a {gap_mib} MiB gap, after a process was stopped for the host"
+                "balloon: releasing {releasing} MiB of a {gap_mib} MiB gap, after a job was stopped for the host"
             ),
         }
         self.inflate(qmp, target, current - target, &gap);
         Release::Target(target)
     }
 
-    fn gap(&self, stats: &GuestStats, current: i64, basis: i64) -> Option<Gap> {
-        let rss = host::resident_bytes(self.config.qemu_pid)?;
+    fn guest_used(&self, stats: &GuestStats, current: i64) -> i64 {
+        let basis = stats.available.unwrap_or(stats.free);
         let ballooned = (self.config.ceiling - current).max(0);
-        let guest_used = (stats.total - basis - ballooned).max(0);
+        (stats.total - basis - ballooned).max(0)
+    }
+
+    fn gap(&self, stats: &GuestStats, current: i64) -> Option<Gap> {
+        let rss = host::resident_bytes(self.config.qemu_pid)?;
+        let guest_used = self.guest_used(stats, current);
         Some(Gap {
             rss,
             guest_used,
@@ -236,7 +277,7 @@ impl Balloon {
             return;
         }
 
-        let Some(gap) = self.gap(&stats, current, basis) else {
+        let Some(gap) = self.gap(&stats, current) else {
             return;
         };
         let Gap {
@@ -347,15 +388,29 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
     const GIB: i64 = 1 << 30;
 
     fn fake_monitor(actual: i64) -> (String, Arc<Mutex<Vec<i64>>>) {
-        let path =
-            std::env::temp_dir().join(format!("balloon-test-{}-{actual}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        fake_monitor_of_a_guest(actual, Some(30 * GIB))
+    }
+
+    fn fake_monitor_of_a_guest(
+        actual: i64,
+        guest_available: Option<i64>,
+    ) -> (String, Arc<Mutex<Vec<i64>>>) {
+        static MONITORS: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "balloon-test-{}-{}.sock",
+            std::process::id(),
+            MONITORS.fetch_add(1, Ordering::Relaxed)
+        ));
+        if let Err(error) = std::fs::remove_file(&path) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
         let listener = UnixListener::bind(&path).expect("bind the fake monitor");
         let targets = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&targets);
@@ -367,10 +422,13 @@ mod tests {
                 for line in reader.lines() {
                     let request: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
                     let reply = match request["execute"].as_str().unwrap() {
-                        "qom-get" => json!({ "last-update": 1, "stats": {
-                            "stat-free-memory": 20 * GIB,
-                            "stat-total-memory": 64 * GIB,
-                            "stat-available-memory": 30 * GIB } }),
+                        "qom-get" => match guest_available {
+                            Some(available) => json!({ "last-update": 1, "stats": {
+                                "stat-free-memory": available - 10 * GIB,
+                                "stat-total-memory": 64 * GIB,
+                                "stat-available-memory": available } }),
+                            None => json!({ "last-update": 0, "stats": {} }),
+                        },
                         "query-balloon" => json!({ "actual": actual }),
                         "balloon" => {
                             recorded
@@ -461,5 +519,76 @@ mod tests {
 
         balloon.tick(&mut qmp, start + Duration::from_secs(901));
         assert_eq!(targets.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_stopped_job_inflates_the_balloon_down_to_what_the_guest_uses() {
+        let actual = 64 * GIB + 3;
+        let (path, targets) = fake_monitor(actual);
+        let mut balloon = balloon();
+        let mut qmp = Qmp::connect(&path).unwrap();
+        let guest_used = 64 * GIB - 30 * GIB;
+        assert_eq!(
+            balloon.give_back(&mut qmp, 2 * GIB, None),
+            Some(guest_used + 8 * GIB)
+        );
+        assert_eq!(*targets.lock().unwrap(), vec![guest_used + 8 * GIB]);
+    }
+
+    #[test]
+    fn a_stopped_job_never_squeezes_the_guest_below_what_it_uses_and_its_headroom() {
+        let (path, targets) = fake_monitor(64 * GIB);
+        let mut balloon = balloon();
+        let mut qmp = Qmp::connect(&path).unwrap();
+        let guest_used = 64 * GIB - 30 * GIB;
+        assert_eq!(
+            balloon.give_back(&mut qmp, 2 * GIB, Some(40 * GIB)),
+            Some(guest_used + 8 * GIB)
+        );
+        assert_eq!(*targets.lock().unwrap(), vec![guest_used + 8 * GIB]);
+    }
+
+    #[test]
+    fn a_stopped_job_of_a_guest_using_little_inflates_only_down_to_twice_the_headroom() {
+        let (path, targets) = fake_monitor_of_a_guest(64 * GIB, Some(60 * GIB));
+        let mut balloon = balloon();
+        let mut qmp = Qmp::connect(&path).unwrap();
+        assert_eq!(balloon.give_back(&mut qmp, 50 * GIB, None), Some(16 * GIB));
+        assert_eq!(*targets.lock().unwrap(), vec![16 * GIB]);
+    }
+
+    #[test]
+    fn without_guest_statistics_a_stopped_job_inflates_by_what_it_held() {
+        let (path, targets) = fake_monitor_of_a_guest(64 * GIB, None);
+        let mut balloon = balloon();
+        let mut qmp = Qmp::connect(&path).unwrap();
+        assert_eq!(
+            balloon.give_back(&mut qmp, 2 * GIB, Some(40 * GIB)),
+            Some(38 * GIB)
+        );
+        assert_eq!(*targets.lock().unwrap(), vec![38 * GIB]);
+    }
+
+    #[test]
+    fn without_guest_statistics_a_stopped_job_inflates_only_down_to_twice_the_headroom() {
+        let (path, targets) = fake_monitor_of_a_guest(64 * GIB, None);
+        let mut balloon = balloon();
+        let mut qmp = Qmp::connect(&path).unwrap();
+        assert_eq!(
+            balloon.give_back(&mut qmp, 2 * GIB, Some(17 * GIB)),
+            Some(16 * GIB)
+        );
+        assert_eq!(*targets.lock().unwrap(), vec![16 * GIB]);
+    }
+
+    #[test]
+    fn a_reclaim_trims_the_balloon_down_to_what_the_guest_uses_at_once() {
+        let actual = 64 * GIB + 4;
+        let (path, targets) = fake_monitor(actual);
+        let mut balloon = balloon();
+        let mut qmp = Qmp::connect(&path).unwrap();
+        let guest_used = 64 * GIB - 30 * GIB;
+        balloon.trim_to_guest_use(&mut qmp);
+        assert_eq!(*targets.lock().unwrap(), vec![guest_used + 8 * GIB]);
     }
 }

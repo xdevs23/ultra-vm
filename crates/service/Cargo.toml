@@ -14,12 +14,12 @@ serde_json = "1"
 humantime = "2.4.0"
 nix = { version = "0.31.3", features = ["fs", "inotify", "poll", "socket"] }
 procfs = { version = "=0.18.0", default-features = false }
-rustix = { version = "=1.1.6", features = ["process"] }
+rustix = { version = "=1.1.6", features = ["net", "process"] }
 vte = "0.15.0"
 
 [[bin]]
 name = "isolated-vm-host-service"
-path = "src/bin/isolated-vm-host-service.rs"
+path = "src/bin/isolated-vm-host-service/main.rs"
 
 [[bin]]
 name = "isolated-vm-guest-service"
