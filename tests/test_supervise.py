@@ -62,13 +62,14 @@ read -r _ < {self.never_written}""")
     def running(self, pid):
         return Path(f"/proc/{pid}").exists()
 
-    def file_server(self, keep):
+    def file_server(self, keep, leave="true"):
         return self.stand_in("file-server", f"""
 case "$1" in
   join) echo 1024 ;;
   socket) echo /nonexistent ;;
   vhost-user-socket) echo /run/voidport/vhost-user.sock ;;
   keep) {keep} ;;
+  leave) {leave} ;;
 esac""")
 
     def voidport_keeper(self, after_binding=None):
@@ -86,7 +87,8 @@ echo "$$" > {self.keeper_pid}
         return self.stand_in("socket-binder", body)
 
     def supervise(self, hostdo_broker, file_server, host_service="true", gpu_relay=None,
-                  socket_binder=None, voidport_keeper=None, stderr=subprocess.DEVNULL):
+                  socket_binder=None, voidport_keeper=None, stderr=subprocess.DEVNULL,
+                  qemu_launch="exec"):
         qemu = self.base / "qemu-system-x86"
         qemu.symlink_to(self.bash)
         runner = self.base / "runner" / "bin"
@@ -95,7 +97,7 @@ echo "$$" > {self.keeper_pid}
         microvm.write_text(
             f"#!{self.bash}\n"
             f"if [ -S {VOIDPORT_SOCKET} ]; then echo bound; else echo unbound; fi > {self.qemu_saw}\n"
-            f"exec {qemu} -c 'read -r _ < {self.vm_may_end}'\n"
+            f"{qemu_launch} {qemu} -c 'read -r _ < {self.vm_may_end}'\n"
         )
         microvm.chmod(0o755)
         share_broker = self.stand_in("share-broker", f"read -r _ < {self.never_written}")
@@ -217,6 +219,36 @@ read -r _ < {self.never_written}""")
             supervisor.wait()
             self.assertTrue(self.exited(qemu), "qemu outlived its supervisor")
             self.assertTrue(self.exited(service), "the host service outlived its supervisor")
+
+    def test_a_terminated_supervisor_takes_down_a_qemu_its_runner_forked(self):
+        (self.vm / "qemu-args").write_text("-m\n512M\n")
+        service = self.stand_in("host-service", f"""
+echo started > {self.starts}
+read -r _ < {self.never_written}""")
+        supervisor = self.supervise(self.blocking_broker(), self.blocking_file_server(), service,
+                                    qemu_launch="")
+        with open(self.starts, "r+b", buffering=0) as starts:
+            self.assertEqual(starts.readline(), b"started\n")
+            qemu = int((self.vm / "qemu.pid").read_text())
+            self.assertTrue(self.running(qemu))
+            supervisor.terminate()
+            supervisor.wait()
+            self.assertTrue(self.exited(qemu), "a forked qemu outlived its supervisor")
+
+    def test_a_handed_off_vm_leaves_the_registry_before_the_file_server(self):
+        leave_saw = self.base / "leave-saw"
+        file_server = self.file_server(
+            keep=f"read -r _ < {self.never_written}",
+            leave=f"if [ -e {self.registry} ]; then echo listed; else echo unlisted; fi > {leave_saw}",
+        )
+        (self.vm / "handed-off").touch()
+        supervisor = self.supervise(self.blocking_broker(), file_server)
+        with open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
+            vm_may_end.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+        self.assertEqual(leave_saw.read_text(), "unlisted\n")
+        self.assertFalse(self.registry.exists())
+        self.assertFalse(self.vm.exists())
 
     def test_a_gpu_relay_serves_its_render_node_until_the_vm_ends(self):
         relay_pid = self.base / "relay-pid"

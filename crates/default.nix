@@ -87,6 +87,9 @@ in
     name = "isolated-vm-manager";
     crates = [
       "manager"
+      "service"
+      "channel"
+      "log"
       "registry"
     ];
     meta.mainProgram = "isolated-vm-manager";

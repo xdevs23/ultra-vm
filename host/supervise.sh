@@ -20,6 +20,7 @@ cd "$VM_DIR"
 HOSTDO_PID=""
 SHARE_PID=""
 QEMU_PID=""
+QEMU_REAL_PID=""
 SERVICE_PID=""
 KEEPER_PID=""
 VOIDPORT_KEEPER_PID=""
@@ -28,21 +29,30 @@ NAMESPACE_JOINED=""
 
 QEMU_OOM_SCORE_ADJ=500
 
+handed_off() {
+  [ -n "$QEMU_PID" ] && [ -f "$VM_DIR/handed-off" ]
+}
+
 reap() {
   [ -n "$SERVICE_PID" ] && kill "$SERVICE_PID" 2>/dev/null || true
   [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
+  [ -n "$QEMU_REAL_PID" ] && is_qemu "$QEMU_REAL_PID" && kill "$QEMU_REAL_PID" 2>/dev/null || true
   [ -n "$VOIDPORT_KEEPER_PID" ] && kill "$VOIDPORT_KEEPER_PID" 2>/dev/null || true
   [ -n "$HOSTDO_PID" ] && kill "$HOSTDO_PID" 2>/dev/null || true
   [ -n "$SHARE_PID" ] && kill "$SHARE_PID" 2>/dev/null || true
   [ -n "$KEEPER_PID" ] && kill "$KEEPER_PID" 2>/dev/null || true
   [ -n "$GPU_RELAY_PID" ] && kill "$GPU_RELAY_PID" 2>/dev/null || true
 
+  if handed_off; then
+    [ -n "$REGISTRY_FILE" ] && rm -f "$REGISTRY_FILE" 2>/dev/null || true
+  fi
+
   if [ -n "$NAMESPACE_JOINED" ]; then
     NAMESPACE_JOINED=""
     @fileServer@ leave "$NAMESPACE" "$STORE_NAMESPACE" || true
   fi
 
-  if [ -n "$QEMU_PID" ] && [ -f "$VM_DIR/handed-off" ]; then
+  if handed_off; then
     case "$VM_DIR" in
       */vms/*)
         cd /
@@ -52,7 +62,6 @@ reap() {
         echo "supervise: refusing to remove '$VM_DIR' — not a VM directory" >&2
         ;;
     esac
-    [ -n "$REGISTRY_FILE" ] && rm -f "$REGISTRY_FILE" 2>/dev/null || true
   fi
 }
 trap reap EXIT INT TERM

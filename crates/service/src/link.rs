@@ -4,6 +4,8 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 use vm_channel::{frame, vsock};
 
+pub const GUEST_ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+
 const SHORTEST_SOCKET_TIMEOUT: Duration = Duration::from_micros(1);
 
 pub trait Bounded: Read + Write {

@@ -1,21 +1,23 @@
 #![forbid(unsafe_code)]
 
+mod stop;
+
 use std::collections::HashSet;
 use std::fs::{DirBuilder, Permissions};
-use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use isolated_vm_service::qmp::Qmp;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use serde::Deserialize;
+use stop::{stop_vm, StopOutcome};
 
 #[derive(Debug, Clone, Deserialize)]
 struct RegistryEntry {
@@ -38,6 +40,8 @@ struct RegistryEntry {
     ssh_host: String,
     #[serde(rename = "vsockCid", default)]
     vsock_cid: u32,
+    #[serde(skip)]
+    file: PathBuf,
 }
 
 impl RegistryEntry {
@@ -47,6 +51,11 @@ impl RegistryEntry {
         } else {
             format!("auxiliary {}", self.name)
         }
+    }
+
+    fn owned_vm_dir(&self, registry_dir: &Path) -> Option<&Path> {
+        let vm_dir = Path::new(&self.vm_dir);
+        (vm_dir.parent() == Some(registry_dir)).then_some(vm_dir)
     }
 }
 
@@ -81,15 +90,15 @@ fn scan_registry() -> Vec<RegistryEntry> {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(reg) = serde_json::from_str::<RegistryEntry>(&raw) else {
+        let Ok(mut reg) = serde_json::from_str::<RegistryEntry>(&raw) else {
             continue;
         };
         if pid_alive(reg.pid) {
+            reg.file = path;
             out.push(reg);
         } else {
             let _ = std::fs::remove_file(&path);
-            let vm_dir = Path::new(&reg.vm_dir);
-            if vm_dir.parent() == Some(dir.as_path()) {
+            if let Some(vm_dir) = reg.owned_vm_dir(&dir) {
                 let _ = std::fs::remove_dir_all(vm_dir);
             }
             swept_any = true;
@@ -100,57 +109,6 @@ fn scan_registry() -> Vec<RegistryEntry> {
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
-}
-
-struct Qmp {
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
-}
-
-impl Qmp {
-    fn connect(path: &str) -> std::io::Result<Qmp> {
-        let stream = UnixStream::connect(path)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let reader = BufReader::new(stream.try_clone()?);
-        let mut qmp = Qmp { stream, reader };
-        qmp.read_line_json()?;
-        qmp.execute("qmp_capabilities", serde_json::json!({}))?;
-        Ok(qmp)
-    }
-
-    fn read_line_json(&mut self) -> std::io::Result<serde_json::Value> {
-        let mut line = String::new();
-        self.reader.read_line(&mut line)?;
-        serde_json::from_str(&line)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-    }
-
-    fn execute(
-        &mut self,
-        cmd: &str,
-        args: serde_json::Value,
-    ) -> std::io::Result<serde_json::Value> {
-        let msg = serde_json::json!({ "execute": cmd, "arguments": args });
-        self.stream.write_all(msg.to_string().as_bytes())?;
-        self.stream.write_all(b"\n")?;
-        loop {
-            let v = self.read_line_json()?;
-            if v.get("event").is_some() {
-                continue;
-            }
-            if let Some(err) = v.get("error") {
-                return Err(std::io::Error::other(
-                    err.get("desc")
-                        .and_then(|d| d.as_str())
-                        .unwrap_or("QMP error")
-                        .to_string(),
-                ));
-            }
-            if v.get("return").is_some() {
-                return Ok(v["return"].clone());
-            }
-        }
-    }
 }
 
 const GRANT_SLOTS: usize = 4;
@@ -273,11 +231,11 @@ fn guest_login(reg: &RegistryEntry) -> Result<Command, String> {
     Ok(ssh)
 }
 
-fn stop_vm(reg: &RegistryEntry) -> Result<(), String> {
-    let mut qmp = Qmp::connect(&reg.control).map_err(|e| format!("QMP connect: {e}"))?;
-    qmp.execute("system_powerdown", serde_json::json!({}))
-        .map(|_| ())
-        .map_err(|e| format!("system_powerdown: {e}"))
+fn describe_stop(id: &str, outcome: &StopOutcome) -> String {
+    match outcome {
+        StopOutcome::ShutdownRequested => format!("shutdown requested for {id}"),
+        StopOutcome::ForceKilled(reason) => format!("force-killed unresponsive VM {id} ({reason})"),
+    }
 }
 
 fn login_dir(tool: &str) -> Result<PathBuf, String> {
@@ -421,7 +379,7 @@ fn run_tui() -> std::io::Result<()> {
                         if let Some(i) = app.vm_state.selected() {
                             if let Some(reg) = app.vms.get(i) {
                                 app.status = match stop_vm(reg) {
-                                    Ok(()) => format!("powerdown sent to {}", reg.id),
+                                    Ok(outcome) => describe_stop(&reg.id, &outcome),
                                     Err(e) => format!("stop failed: {e}"),
                                 };
                             }
@@ -502,7 +460,7 @@ fn main() {
                 std::process::exit(1);
             };
             match stop_vm(&reg) {
-                Ok(()) => println!("powerdown sent to {}", reg.id),
+                Ok(outcome) => println!("{}", describe_stop(&reg.id, &outcome)),
                 Err(e) => {
                     eprintln!("{e}");
                     std::process::exit(1);

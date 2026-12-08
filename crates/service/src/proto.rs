@@ -20,6 +20,7 @@ pub enum Command {
     Measure,
     StorageReport(StorageReport),
     Clean(Cleanup),
+    Shutdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,5 +322,10 @@ mod tests {
             panic!("the storage report arrived as another command");
         };
         assert_eq!(received, report);
+    }
+
+    #[test]
+    fn a_shutdown_request_crosses_the_wire_unchanged() {
+        assert!(matches!(framed(&Command::Shutdown), Command::Shutdown));
     }
 }

@@ -2,7 +2,7 @@ use crate::proto::{
     Cleanup, Command, CpuReport, Reply, Report, RescueReport, Status, StorageReport,
 };
 use std::io::{self, Read, Write};
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use vm_channel::frame::{self, ReadError};
 
 pub trait Guest {
@@ -16,24 +16,33 @@ pub trait Guest {
     fn measure(&self) -> Reply;
     fn deliver_storage_report(&self, report: &StorageReport) -> Reply;
     fn clean(&self, cleanup: Cleanup) -> Reply;
+    fn shutdown(&self) -> Reply;
 }
 
 pub struct Commands<G> {
     guest: G,
     reclaiming: Mutex<()>,
+    shutdown_replies: Arc<Mutex<()>>,
 }
 
 impl<G: Guest> Commands<G> {
-    pub fn new(guest: G) -> Self {
+    pub fn new(guest: G, shutdown_replies: Arc<Mutex<()>>) -> Self {
         Self {
             guest,
             reclaiming: Mutex::new(()),
+            shutdown_replies,
         }
     }
 
     pub fn serve<S: Read + Write>(&self, mut host: S) -> io::Result<()> {
         loop {
-            let reply = match frame::read_frame::<_, Command>(&mut host) {
+            let command = frame::read_frame::<_, Command>(&mut host);
+            let replying_to_shutdown = matches!(command, Ok(Command::Shutdown)).then(|| {
+                self.shutdown_replies
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            });
+            let reply = match command {
                 Ok(Command::ReclaimMemory) => self.reclaim_alone(),
                 Ok(Command::Report(report)) => self.guest.deliver_memory_report(&report),
                 Ok(Command::CpuReport(report)) => self.guest.deliver_cpu_report(&report),
@@ -44,10 +53,12 @@ impl<G: Guest> Commands<G> {
                 Ok(Command::Measure) => self.guest.measure(),
                 Ok(Command::StorageReport(report)) => self.guest.deliver_storage_report(&report),
                 Ok(Command::Clean(cleanup)) => self.guest.clean(cleanup),
+                Ok(Command::Shutdown) => self.guest.shutdown(),
                 Err(ReadError::Closed) => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
             frame::write_frame(&mut host, &reply)?;
+            drop(replying_to_shutdown);
         }
     }
 
@@ -71,7 +82,6 @@ mod tests {
     use crate::proto::{Pressure, ReleaseState, VmShare};
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::{self, Receiver, Sender};
-    use std::sync::Arc;
     use std::thread;
 
     struct SlowReclaim {
@@ -119,6 +129,10 @@ mod tests {
         }
 
         fn clean(&self, _: Cleanup) -> Reply {
+            Reply::Done
+        }
+
+        fn shutdown(&self) -> Reply {
             Reply::Done
         }
     }
@@ -198,13 +212,17 @@ mod tests {
         fn clean(&self, _: Cleanup) -> Reply {
             Reply::Done
         }
+
+        fn shutdown(&self) -> Reply {
+            Reply::Done
+        }
     }
 
     fn served(sent: &[u8]) -> io::Result<()> {
         let (mut host, guest) = UnixStream::pair().unwrap();
         host.write_all(sent).unwrap();
         host.shutdown(std::net::Shutdown::Write).unwrap();
-        Commands::new(Idle).serve(guest)
+        Commands::new(Idle, Arc::default()).serve(guest)
     }
 
     #[test]
@@ -273,6 +291,10 @@ mod tests {
         fn clean(&self, _: Cleanup) -> Reply {
             Reply::Done
         }
+
+        fn shutdown(&self) -> Reply {
+            Reply::Done
+        }
     }
 
     fn cc() -> Resident {
@@ -295,7 +317,7 @@ mod tests {
 
     #[test]
     fn every_stopped_process_of_the_job_reaches_the_host() {
-        let mut host = connect(&Arc::new(Commands::new(StopsOne)));
+        let mut host = connect(&Arc::new(Commands::new(StopsOne, Arc::default())));
         let Reply::Stopped(stopped) = ask(&mut host, &Command::StopLargestJob) else {
             panic!("the guest did not report a stopped job");
         };
@@ -308,7 +330,7 @@ mod tests {
 
     #[test]
     fn the_heaviest_stoppable_job_reaches_the_host() {
-        let mut host = connect(&Arc::new(Commands::new(StopsOne)));
+        let mut host = connect(&Arc::new(Commands::new(StopsOne, Arc::default())));
         let Reply::Stoppable(Some(job)) = ask(&mut host, &Command::InspectStoppable) else {
             panic!("the guest did not report a stoppable job");
         };
@@ -360,14 +382,19 @@ mod tests {
         fn clean(&self, _: Cleanup) -> Reply {
             Reply::Done
         }
+
+        fn shutdown(&self) -> Reply {
+            Reply::Done
+        }
     }
 
     #[test]
     fn a_rescue_report_reaches_the_guest_with_every_stopped_process() {
         let (taken, reports) = mpsc::channel();
-        let mut host = connect(&Arc::new(Commands::new(TakesRescueReports(Mutex::new(
-            taken,
-        )))));
+        let mut host = connect(&Arc::new(Commands::new(
+            TakesRescueReports(Mutex::new(taken)),
+            Arc::default(),
+        )));
         let stopped = |pid| Resident {
             pid,
             binary: None,
@@ -388,14 +415,149 @@ mod tests {
         assert_eq!(delivered.returned, 2 << 30);
     }
 
+    fn held(gate: &Mutex<()>) -> bool {
+        matches!(gate.try_lock(), Err(TryLockError::WouldBlock))
+    }
+
+    struct ShutsDown {
+        gate: Arc<Mutex<()>>,
+        gated: Mutex<Vec<bool>>,
+    }
+
+    impl Guest for ShutsDown {
+        fn reclaim_memory(&self) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_memory_report(&self, _: &Report) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_cpu_report(&self, _: &CpuReport) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_rescue_report(&self, _: &RescueReport) -> Reply {
+            Reply::Done
+        }
+
+        fn publish(&self, _: &Status) -> Reply {
+            Reply::Done
+        }
+
+        fn inspect_stoppable(&self) -> Reply {
+            Reply::Stoppable(None)
+        }
+
+        fn stop_largest_job(&self) -> Reply {
+            Reply::NothingToStop
+        }
+
+        fn measure(&self) -> Reply {
+            Reply::Done
+        }
+
+        fn deliver_storage_report(&self, _: &StorageReport) -> Reply {
+            Reply::Done
+        }
+
+        fn clean(&self, _: Cleanup) -> Reply {
+            Reply::Done
+        }
+
+        fn shutdown(&self) -> Reply {
+            self.gated.lock().unwrap().push(held(&self.gate));
+            Reply::Failed("shutdown was already requested".into())
+        }
+    }
+
+    struct GatedHost {
+        sent: io::Cursor<Vec<u8>>,
+        gate: Arc<Mutex<()>>,
+        answer: Vec<u8>,
+        gated: Vec<bool>,
+    }
+
+    impl GatedHost {
+        fn sending(command: &Command, gate: &Arc<Mutex<()>>) -> GatedHost {
+            let mut sent = Vec::new();
+            frame::write_frame(&mut sent, command).unwrap();
+            GatedHost {
+                sent: io::Cursor::new(sent),
+                gate: Arc::clone(gate),
+                answer: Vec::new(),
+                gated: Vec::new(),
+            }
+        }
+
+        fn reply(&self) -> Reply {
+            frame::read_frame(&mut &self.answer[..]).unwrap()
+        }
+    }
+
+    impl Read for GatedHost {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.sent.read(buf)
+        }
+    }
+
+    impl Write for GatedHost {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.gated.push(held(&self.gate));
+            self.answer.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.gated.push(held(&self.gate));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_shutdown_gate_stays_closed_until_the_shutdown_answer_is_written() {
+        let gate = Arc::new(Mutex::new(()));
+        let mut host = GatedHost::sending(&Command::Shutdown, &gate);
+        let commands = Commands::new(
+            ShutsDown {
+                gate: Arc::clone(&gate),
+                gated: Mutex::new(Vec::new()),
+            },
+            Arc::clone(&gate),
+        );
+        commands.serve(&mut host).unwrap();
+        assert_eq!(*commands.guest.gated.lock().unwrap(), [true]);
+        assert!(!host.gated.is_empty());
+        assert!(host.gated.iter().all(|&gated| gated));
+        let Reply::Failed(reason) = host.reply() else {
+            panic!("the guest answer did not reach the host");
+        };
+        assert_eq!(reason, "shutdown was already requested");
+        assert!(!held(&gate));
+    }
+
+    #[test]
+    fn answers_to_other_commands_leave_the_shutdown_gate_open() {
+        let gate = Arc::new(Mutex::new(()));
+        let mut host = GatedHost::sending(&Command::Measure, &gate);
+        Commands::new(Idle, Arc::clone(&gate))
+            .serve(&mut host)
+            .unwrap();
+        assert!(!host.gated.is_empty());
+        assert!(!host.gated.iter().any(|&gated| gated));
+        assert!(matches!(host.reply(), Reply::Done));
+    }
+
     #[test]
     fn a_status_is_published_while_a_reclaim_runs() {
         let (started, reclaim_started) = mpsc::channel();
         let (finish_reclaim, finish) = mpsc::channel();
-        let commands = Arc::new(Commands::new(SlowReclaim {
-            started: Mutex::new(started),
-            finish: Mutex::new(finish),
-        }));
+        let commands = Arc::new(Commands::new(
+            SlowReclaim {
+                started: Mutex::new(started),
+                finish: Mutex::new(finish),
+            },
+            Arc::default(),
+        ));
         let mut reclaims = connect(&commands);
         let mut statuses = connect(&commands);
 

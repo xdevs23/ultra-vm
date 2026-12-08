@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use isolated_vm_service::cleanup::{Cleaner, Tools};
 use isolated_vm_service::commands::{self, Commands};
 use isolated_vm_service::episodes::REPEAT;
@@ -12,18 +14,24 @@ use isolated_vm_service::proto::{
 use isolated_vm_service::session::{self, guest::Session};
 use isolated_vm_service::space::Volume;
 use isolated_vm_service::victim::{self, Protection, StoppedJob};
+use nix::sys::signal::{SigSet, Signal};
 use serde::{Deserialize, Serialize};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+use std::mem;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use vm_channel::{accept, vsock};
 
 fn main() {
+    let shutdown_replies = Arc::new(Mutex::new(()));
+    stop_on_sigterm_once_shutdown_replies_are_written(Arc::clone(&shutdown_replies));
     match session_from_env() {
         Some(session) => {
             let session = Arc::new(session);
@@ -39,7 +47,40 @@ fn main() {
         }
         None => log!("no session is configured; only management commands are served"),
     }
-    serve_management();
+    serve_management(shutdown_replies);
+}
+
+fn stop_on_sigterm_once_shutdown_replies_are_written(shutdown_replies: Arc<Mutex<()>>) {
+    let mut sigterm = SigSet::empty();
+    sigterm.add(Signal::SIGTERM);
+    if let Err(error) = sigterm.thread_block() {
+        log!("SIGTERM can cut off a shutdown answer to the host, as it cannot be blocked: {error}");
+        return;
+    }
+    let waiter = thread::Builder::new().spawn(move || stop_on(sigterm, &shutdown_replies));
+    if let Err(error) = waiter {
+        log!("SIGTERM can cut off a shutdown answer to the host, as nothing can wait for it: {error}");
+        if let Err(error) = sigterm.thread_unblock() {
+            log!("SIGTERM cannot stop this service, as it stays blocked: {error}");
+        }
+    }
+}
+
+fn stop_on(signals: SigSet, shutdown_replies: &Mutex<()>) {
+    match signals.wait() {
+        Ok(signal) => {
+            let replies = shutdown_replies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            mem::forget(replies);
+            log!("stopping on {signal}");
+            process::exit(0);
+        }
+        Err(error) => {
+            log!("cannot wait for SIGTERM, so stopping now: {error}");
+            process::exit(1);
+        }
+    }
 }
 
 fn outage(served: &'static str) -> impl FnMut(accept::Outage<'_>) {
@@ -123,7 +164,7 @@ fn serve_sessions(session: Arc<Session>) {
     }
 }
 
-fn serve_management() {
+fn serve_management(shutdown_replies: Arc<Mutex<()>>) {
     let listener = listen(GUEST_PORT);
     let protection = Protection::from_env()
         .inspect_err(|error| log!("no process will be stopped for the host: {error}"))
@@ -136,10 +177,16 @@ fn serve_management() {
                 .inspect_err(|error| log!("cannot start the cleanup worker: {error}"))
                 .ok()
         });
-    let commands = Arc::new(Commands::new(ThisGuest {
-        protection,
-        cleaner,
-    }));
+    let commands = Arc::new(Commands::new(
+        ThisGuest {
+            protection,
+            cleaner,
+            systemctl: std::env::var_os("ISOLATED_VM_SYSTEMCTL")
+                .unwrap_or_else(|| "systemctl".into()),
+            shutdown_requested: Mutex::new(false),
+        },
+        shutdown_replies,
+    ));
     for (stream, cid) in accept::connections(&listener, outage("management connections")) {
         if cid != vsock::CID_HOST {
             continue;
@@ -156,6 +203,8 @@ fn serve_management() {
 struct ThisGuest {
     protection: Option<Protection>,
     cleaner: Option<Cleaner>,
+    systemctl: OsString,
+    shutdown_requested: Mutex<bool>,
 }
 
 impl commands::Guest for ThisGuest {
@@ -224,6 +273,38 @@ impl commands::Guest for ThisGuest {
             Ok(()) => Reply::Done,
             Err(refusal) => Reply::Failed(refusal.to_string()),
         }
+    }
+
+    fn shutdown(&self) -> Reply {
+        let mut requested = self
+            .shutdown_requested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *requested {
+            return Reply::Failed("shutdown was already requested".into());
+        }
+        let reply = power_off(&self.systemctl);
+        *requested = matches!(reply, Reply::Done);
+        reply
+    }
+}
+
+fn power_off(systemctl: &OsStr) -> Reply {
+    let output = match process::Command::new(systemctl)
+        .args(["poweroff", "--no-block"])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => return Reply::Failed(format!("could not run systemctl: {error}")),
+    };
+    if output.status.success() {
+        log!("shutting down, as the host asked");
+        return Reply::Done;
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    match said.trim() {
+        "" => Reply::Failed(format!("systemctl poweroff ended with {}", output.status)),
+        said => Reply::Failed(format!("systemctl poweroff failed: {said}")),
     }
 }
 
@@ -456,4 +537,52 @@ fn write_atomically<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let json = serde_json::to_vec(value).map_err(io::Error::other)?;
     fs::write(&partial, json)?;
     fs::rename(&partial, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isolated_vm_service::commands::Guest as _;
+
+    fn guest_with_systemctl(systemctl: &str) -> ThisGuest {
+        ThisGuest {
+            protection: None,
+            cleaner: None,
+            systemctl: systemctl.into(),
+            shutdown_requested: Mutex::new(false),
+        }
+    }
+
+    fn refusal(reply: Reply) -> String {
+        match reply {
+            Reply::Failed(reason) => reason,
+            other => panic!("the shutdown was not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_shutdown_systemctl_takes_is_done_and_any_further_one_is_refused() {
+        let guest = guest_with_systemctl("true");
+        assert!(matches!(guest.shutdown(), Reply::Done));
+        assert_eq!(refusal(guest.shutdown()), "shutdown was already requested");
+    }
+
+    #[test]
+    fn a_shutdown_systemctl_rejects_is_reported_and_leaves_shutdown_open_to_request_again() {
+        let guest = guest_with_systemctl("false");
+        for _ in 0..2 {
+            assert_eq!(
+                refusal(guest.shutdown()),
+                "systemctl poweroff ended with exit status: 1"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shutdown_without_systemctl_is_reported_and_leaves_shutdown_open_to_request_again() {
+        let guest = guest_with_systemctl("/nonexistent/systemctl");
+        for _ in 0..2 {
+            assert!(refusal(guest.shutdown()).starts_with("could not run systemctl: "));
+        }
+    }
 }

@@ -1,15 +1,13 @@
 use crate::upkeep::{Qemu, Reclaim, SharedUpkeep};
 use isolated_vm_service::cluster::{PeerOp, PeerResult};
 use isolated_vm_service::coordinator::STOP_WITHIN;
-use isolated_vm_service::link::{Link, Vsock};
+use isolated_vm_service::link::{Link, Vsock, GUEST_ANSWERS_WITHIN};
 use isolated_vm_service::processes::Resident;
 use isolated_vm_service::proto::{Command, Reply};
 use isolated_vm_service::reclaim::{Reclaimed, Reclaimer};
 use isolated_vm_service::vm_requests::ServedVm;
 use std::io;
 use std::time::Duration;
-
-pub const GUEST_ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 
 const _: () = assert!(
     GUEST_ANSWERS_WITHIN.as_millis() < STOP_WITHIN.as_millis(),

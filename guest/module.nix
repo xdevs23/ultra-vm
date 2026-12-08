@@ -763,6 +763,7 @@ in
         ISOLATED_VM_STORE_VOLUME = config.microvm.writableStoreOverlay;
         ISOLATED_VM_NIX = "${config.nix.package}/bin/nix";
         ISOLATED_VM_TRIM = "${trimScript}";
+        ISOLATED_VM_SYSTEMCTL = "${config.systemd.package}/bin/systemctl";
         ISOLATED_VM_SESSION_PROGRAMS = lib.concatStringsSep ":" cfg.session.programs;
         ISOLATED_VM_PROTECTED_PACKAGES = lib.concatStringsSep ":" [
           "${voidport}"
