@@ -41,6 +41,12 @@ struct Planned {
     rules: Vec<voidport::Rule>,
 }
 
+struct Target {
+    host_path: String,
+    is_file: bool,
+    rules: Vec<voidport::Rule>,
+}
+
 impl<R: Reach> Broker<R> {
     pub fn answer<S: Read + Write>(&mut self, caller: &mut S) -> io::Result<()> {
         match frame::read_frame(caller)? {
@@ -201,6 +207,34 @@ impl<R: Reach> Broker<R> {
     }
 
     fn plan(&mut self, name: &Name, path: &str, mode: Mode) -> Result<Planned, NotServed> {
+        let Target {
+            host_path,
+            is_file,
+            rules,
+        } = self.target(path, mode)?;
+        if self.lan.is_none() {
+            let lan = LanServer::start(&self.lan_directory, self.lan_listen)
+                .map_err(NotServed::Failed)?;
+            self.lan = Some(lan);
+        }
+        let lan = self.lan.as_mut().expect("started above");
+        let record = &mut self.record;
+        let draw = || token::random().map(|token| format!("{name}-{token}"));
+        let namespace = lan
+            .namespace(name, || match record {
+                Some(record) => record.namespace(name, draw),
+                None => draw(),
+            })
+            .map_err(NotServed::Failed)?;
+        Ok(Planned {
+            namespace,
+            host_path,
+            is_file,
+            rules,
+        })
+    }
+
+    fn target(&self, path: &str, mode: Mode) -> Result<Target, NotServed> {
         if !path.starts_with('/') {
             return Err(NotServed::Refused(format!(
                 "{path} is not an absolute path"
@@ -225,24 +259,14 @@ impl<R: Reach> Broker<R> {
                 "{path} is neither a directory nor a file"
             )));
         }
-        let rules = rules::for_share(&reached.rules, &reached.namespace_path, &host_path, mode);
-
-        if self.lan.is_none() {
-            let lan = LanServer::start(&self.lan_directory, self.lan_listen)
-                .map_err(NotServed::Failed)?;
-            self.lan = Some(lan);
-        }
-        let lan = self.lan.as_mut().expect("started above");
-        let record = &mut self.record;
-        let draw = || token::random().map(|token| format!("{name}-{token}"));
-        let namespace = lan
-            .namespace(name, || match record {
-                Some(record) => record.namespace(name, draw),
-                None => draw(),
-            })
-            .map_err(NotServed::Failed)?;
-        Ok(Planned {
-            namespace,
+        let rules = rules::for_share(
+            &reached.rules,
+            &reached.namespace_path,
+            &host_path,
+            mode,
+            reached.allowed,
+        );
+        Ok(Target {
             host_path,
             is_file: kind.is_file(),
             rules,
@@ -320,5 +344,85 @@ impl Planned {
                 file: None,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reach::Reached;
+    use super::*;
+    use voidport::Rule;
+
+    const LISTED_STORE_PATH: &str = "/nix/.ro-store/abc-listed";
+
+    struct ListedStorePath {
+        host_path: String,
+    }
+
+    impl Reach for ListedStorePath {
+        fn reach(&self, _path: &str) -> Result<Reached, NotServed> {
+            Ok(Reached {
+                host_path: self.host_path.clone(),
+                allowed: ShareMode::Immutable,
+                namespace_path: LISTED_STORE_PATH.into(),
+                rules: vec![Rule {
+                    path: "/nix/.ro-store".into(),
+                    mode: ShareMode::Immutable,
+                    pattern: None,
+                    target: Some("/nix/store".into()),
+                    names_file: Some("/closure/store-paths".into()),
+                }],
+            })
+        }
+    }
+
+    fn broker(label: &str) -> (Broker<ListedStorePath>, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("auxiliary-broker-{label}-{}", std::process::id()));
+        let host_path = root.join("store");
+        std::fs::create_dir_all(&host_path).unwrap();
+        let broker = Broker {
+            reach: ListedStorePath {
+                host_path: host_path.to_str().unwrap().to_owned(),
+            },
+            lan_directory: root.join("lan"),
+            lan_listen: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+            lan: None,
+            shares: Shares::default(),
+            record: None,
+        };
+        (broker, root)
+    }
+
+    #[test]
+    fn an_immutable_path_is_refused_read_write() {
+        let (broker, root) = broker("immutable-rw");
+        let target = broker.target(LISTED_STORE_PATH, Mode::Rw);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(target, Err(NotServed::Refused(_))));
+    }
+
+    #[test]
+    fn an_immutable_path_shared_read_only_stays_immutable() {
+        let (broker, root) = broker("immutable-ro");
+        let target = broker.target(LISTED_STORE_PATH, Mode::Ro);
+        std::fs::remove_dir_all(&root).unwrap();
+        let target = target.map_err(NotServed::into_reason).unwrap();
+        let host_path = broker.reach.host_path;
+        assert_eq!(target.host_path, host_path);
+        assert_eq!(
+            target.rules.first(),
+            Some(&Rule {
+                path: host_path.clone(),
+                mode: ShareMode::Immutable,
+                pattern: None,
+                target: Some(host_path),
+                names_file: None,
+            })
+        );
+        assert!(target
+            .rules
+            .iter()
+            .all(|rule| rule.mode == ShareMode::Immutable));
     }
 }

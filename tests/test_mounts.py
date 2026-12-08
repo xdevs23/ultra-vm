@@ -40,6 +40,94 @@ class VmMountTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(result.returncode, 0)
 
+    def run_add_share(self, *arguments):
+        text = (ROOT / "host/launcher.sh").read_text()
+        check_path = "check_path() {" + text.split("check_path() {", 1)[1].split("\n}\n", 1)[0]
+        guard = "VM_STORE_PATHS=(" + text.split("VM_STORE_PATHS=(", 1)[1]
+        guard = guard.split("add_share() {", 1)[0] + "add_share() {" + guard.split(
+            "add_share() {", 1
+        )[1].split("\n}\n", 1)[0]
+        script = (
+            "PROG=test\n" + check_path + "\n}\n"
+            + guard.replace("@reservedPaths@", "/vm/store /vm/lower /vm/volume") + "\n}\n"
+            + 'add_share "$@"\nprintf "%s\\n" "${SHARES[@]}"\n'
+        )
+        return subprocess.run(
+            ["bash", "-c", script, "test", *arguments], capture_output=True, text=True,
+        )
+
+    def test_a_share_cannot_be_mounted_at_beneath_or_above_a_store_path_of_the_vm(self):
+        for mountpoint in ("/vm/store", "/vm/lower/sub", "/vm//volume/", "/vm", "/"):
+            with self.subTest(mountpoint=mountpoint):
+                result = self.run_add_share("/host/data", mountpoint, "ro")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("overlaps the Nix store of the VM", result.stderr)
+
+    def test_a_share_from_the_store_of_the_vm_keeps_its_path_in_the_share_namespace(self):
+        for source in ("/vm/store/abc-terminfo/share", "/vm", "/vm/storehouse"):
+            with self.subTest(source=source):
+                result = self.run_add_share(source, "/run/shared", "ro")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"{source}|/run/shared|ro|core|{source}\n")
+
+    def run_reconcile_guard(self, path):
+        text = (ROOT / "guest/module.nix").read_text()
+        reserved = text.split("reservedPathFunction = ''\n", 1)[1].split("\n  '';", 1)[0]
+        reconcile = text.split("reconcileScript = ", 1)[1]
+        declared, umount = (
+            "    " + name + "() {" + reconcile.split("    " + name + "() {", 1)[1].split("\n    }\n", 1)[0]
+            + "\n    }\n"
+            for name in ("_declared", "_umount")
+        )
+        table = self.directory / "voidport-mounts"
+        table.write_text("/home/u/declared direct rw\n")
+        replacements = {
+            "${lib.escapeShellArgs cfg.reservedPaths}": "/nix/store /nix/.ro-store /nix/.rw-store",
+            "${runtimeDir}/voidport-mounts": str(table),
+            "${pkgs.systemd}/bin/": "",
+            "${pkgs.util-linux}/bin/": "",
+            "${fileShareStaging}": "/run/isolated-vm-file-shares",
+            "''${": "${",
+        }
+        script = "\n".join((reserved, declared, umount))
+        for old, new in replacements.items():
+            script = script.replace(old, new)
+        stubs = "".join(
+            f'{command}() {{ echo "{command} $*" >> "$CALLS"; return 1; }}\n'
+            for command in ("systemctl", "systemd-escape", "mountpoint", "umount", "rmdir", "rm")
+        )
+        calls = self.directory / "calls"
+        calls.write_text("")
+        result = subprocess.run(
+            ["bash", "-c", stubs + script + '_declared "$1"; echo "declared=$?"; _umount "$1"',
+             "test", path],
+            capture_output=True, text=True, env={**os.environ, "CALLS": str(calls)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip() == "declared=0", calls.read_text().splitlines()
+
+    def test_the_guest_never_unmounts_or_mounts_over_the_nix_store_of_the_vm(self):
+        for path in (
+            "/", "/nix", "/nix/store", "/nix/.ro-store", "/nix/.rw-store",
+            "/nix/store/abc-terminfo/share", "/nix/.ro-store/abc-terminfo", "/nix/.rw-store/store/x",
+        ):
+            with self.subTest(path=path):
+                declared, calls = self.run_reconcile_guard(path)
+                self.assertTrue(declared)
+                self.assertEqual(calls, [])
+
+    def test_the_guest_unmounts_and_mounts_shares_outside_the_nix_store_of_the_vm(self):
+        for path in ("/nix/storehouse", "/nix/.ro-store-old", "/home/u/project"):
+            with self.subTest(path=path):
+                declared, calls = self.run_reconcile_guard(path)
+                self.assertFalse(declared)
+                self.assertIn(f"mountpoint -q {path}", calls)
+                self.assertIn(f"rmdir {path}", calls)
+
+    def test_the_guest_keeps_treating_paths_on_the_bootstrap_table_as_declared(self):
+        declared, _ = self.run_reconcile_guard("/home/u/declared/sub")
+        self.assertTrue(declared)
+
     def write_mount_loop(self):
         text = (ROOT / "guest/module.nix").read_text()
         text = text.split("voidportMountScript = ", 1)[1]
@@ -108,7 +196,10 @@ echo "guest=$(cat {guest})"
     def test_real_mount_order_and_permissions(self):
         self.write_mount_loop()
         launcher = (ROOT / "host/launcher.sh").read_text()
-        add_rule = "add_rule() {" + launcher.split("add_rule() {", 1)[1].split("\n", 1)[0] + "\n"
+        add_rule = "".join(
+            name + launcher.split(name, 1)[1].split("\n", 1)[0] + "\n"
+            for name in ("rule_line() {", "add_rule() {")
+        )
         rules = launcher.split('declare -A _graft_modes=()', 1)[1].split(
             '\nfor _er in "${EXTENSION_RULES[@]}"; do\n', 1
         )[0]

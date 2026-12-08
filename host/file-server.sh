@@ -248,27 +248,42 @@ serve_on_vhost_user() {
 }
 
 compose_namespace() {
-  local namespace="$1" rules="$2" mode path target
+  local namespace="$1" rules="$2" mode path target names_file rule
   ctl namespace delete "$namespace" >/dev/null 2>&1 || true
   ctl namespace create --ownership map --uid-map uid:0 --gid-map gid:0 \
     --unmapped passthrough "$namespace" >/dev/null || return 1
-  while IFS=$'\t' read -r mode path target; do
+  while IFS=$'\t' read -r mode path target names_file; do
     [ -n "$mode" ] || continue
-    if [ -n "$target" ]; then
-      ctl rule add --mode "$mode" "$namespace" "$path" --target "$target" >/dev/null || return 1
+    if [ "$mode" = immutable ]; then
+      rule=(--immutable "$namespace" "$path")
     else
-      ctl rule add --mode "$mode" "$namespace" "$path" >/dev/null || return 1
+      rule=(--mode "$mode" "$namespace" "$path")
     fi
+    [ -z "$target" ] || rule+=(--target "$target")
+    [ -z "$names_file" ] || rule+=(--names-file "$names_file")
+    ctl rule add "${rule[@]}" >/dev/null || return 1
   done < "$rules"
 }
 
-JOINING=""
+NAMESPACES=()
+RULES_FILES=()
+take_namespaces() {
+  [ "$#" -gt 0 ] && [ $(($# % 2)) = 0 ] || fail "every namespace needs a rules file"
+  while [ "$#" -gt 0 ]; do
+    ours "$1" || fail "not an isolated-vm namespace name: $1"
+    NAMESPACES+=("$1")
+    RULES_FILES+=("$2")
+    shift 2
+  done
+}
+
 JOINED=""
 abandon_join() {
-  if [ -z "$JOINING" ] || [ -n "$JOINED" ]; then
-    return 0
-  fi
-  ctl namespace delete "$JOINING" >/dev/null 2>&1 || true
+  local namespace
+  [ -z "$JOINED" ] || return 0
+  for namespace in "${NAMESPACES[@]}"; do
+    ctl namespace delete "$namespace" >/dev/null 2>&1 || true
+  done
   stop_if_idle
 }
 
@@ -283,10 +298,10 @@ sweep_other_versions() {
 }
 
 join() {
-  local vm_dir="$1" rules="$3" port
-  JOINING="$2"
+  local vm_dir="$1" port index
+  shift
   [ -d "$vm_dir" ] || fail "no such VM directory: $vm_dir"
-  ours "$JOINING" || fail "not an isolated-vm namespace name: $JOINING"
+  take_namespaces "$@"
   sweep_other_versions
   take_lock "$LOCK_WAIT"
   trap 'exit 1' INT TERM
@@ -295,7 +310,10 @@ join() {
   sweep_dead
   port="$(serve_on_vsock)"
   serve_on_vhost_user
-  compose_namespace "$JOINING" "$rules" || fail "could not compose the namespace $JOINING"
+  for index in "${!NAMESPACES[@]}"; do
+    compose_namespace "${NAMESPACES[index]}" "${RULES_FILES[index]}" \
+      || fail "could not compose the namespace ${NAMESPACES[index]}"
+  done
   JOINED=1
   echo "$port"
 }
@@ -309,9 +327,10 @@ serves_vsock_port() {
 }
 
 restore() {
-  local namespace="$1" rules="$2" port="$3" reply
-  ours "$namespace" || fail "not an isolated-vm namespace name: $namespace"
+  local port="$1" reply index
+  shift
   [[ $port =~ ^[0-9]+$ ]] || fail "not a vsock port: $port"
+  take_namespaces "$@"
   take_lock "$LOCK_WAIT"
   if ! server_up; then
     start_server
@@ -323,27 +342,32 @@ restore() {
       || fail "could not serve vsock port $port again: $reply"
   fi
   serve_on_vhost_user
-  if ! has_namespace "$namespace"; then
-    echo "isolated-vm-file-server: the file server lost $namespace." \
+  for index in "${!NAMESPACES[@]}"; do
+    has_namespace "${NAMESPACES[index]}" && continue
+    echo "isolated-vm-file-server: the file server lost ${NAMESPACES[index]}." \
       "It gets the shares of its launch back, without the rules added since." >&2
-    compose_namespace "$namespace" "$rules" || fail "could not compose the namespace $namespace"
-  fi
+    compose_namespace "${NAMESPACES[index]}" "${RULES_FILES[index]}" \
+      || fail "could not compose the namespace ${NAMESPACES[index]}"
+  done
   release_lock
 }
 
 keep() {
-  local pid
-  restore "$@"
+  local port="$3" pid
+  restore "$port" "$1" "$2" "${@:4}"
   pid="$(server_process)" || fail "the file server process is not visible from here"
-  echo "$3"
+  echo "$port"
   setpriv --pdeathsig=TERM waitpid --exited "$pid"
   fail "the file server ended"
 }
 
 leave() {
+  local namespace
   take_lock "$LOCK_WAIT"
   if server_up || recover_server; then
-    ctl namespace delete "$1" >/dev/null 2>&1 || true
+    for namespace in "$@"; do
+      ctl namespace delete "$namespace" >/dev/null 2>&1 || true
+    done
     sweep_dead
     stop_if_idle
   fi
@@ -371,16 +395,21 @@ case "${1-}" in
     new_namespace_name "$2"
     ;;
   join)
-    [ "$#" = 4 ] || fail "usage: join <vm-dir> <namespace> <rules-file>"
-    join "$2" "$3" "$4"
+    [ "$#" -ge 4 ] && [ $(($# % 2)) = 0 ] \
+      || fail "usage: join <vm-dir> <namespace> <rules-file> [<namespace> <rules-file>]..."
+    shift
+    join "$@"
     ;;
   keep)
-    [ "$#" = 4 ] || fail "usage: keep <namespace> <rules-file> <vsock-port>"
-    keep "$2" "$3" "$4"
+    [ "$#" -ge 4 ] && [ $(($# % 2)) = 0 ] \
+      || fail "usage: keep <namespace> <rules-file> <vsock-port> [<namespace> <rules-file>]..."
+    shift
+    keep "$@"
     ;;
   leave)
-    [ "$#" = 2 ] || fail "usage: leave <namespace>"
-    leave "$2"
+    [ "$#" -ge 2 ] || fail "usage: leave <namespace>..."
+    shift
+    leave "$@"
     ;;
   sweep) sweep ;;
   sweep-server) sweep_server ;;

@@ -31,14 +31,16 @@ pub enum ShareMode {
     Rw,
     Ro,
     Hidden,
+    Immutable,
 }
 
 impl ShareMode {
-    pub fn as_str(self) -> &'static str {
+    fn arguments(self) -> &'static [&'static str] {
         match self {
-            Self::Rw => "rw",
-            Self::Ro => "ro",
-            Self::Hidden => "hidden",
+            Self::Rw => &["--mode", "rw"],
+            Self::Ro => &["--mode", "ro"],
+            Self::Hidden => &["--mode", "hidden"],
+            Self::Immutable => &["--immutable"],
         }
     }
 }
@@ -51,6 +53,8 @@ pub struct Rule {
     pub pattern: Option<String>,
     #[serde(default)]
     pub target: Option<String>,
+    #[serde(default)]
+    pub names_file: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -153,19 +157,16 @@ impl Control {
     }
 
     pub fn add_rule(&self, namespace: &str, rule: &Rule) -> Result<(), String> {
-        let mut arguments = vec![
-            "rule",
-            "add",
-            namespace,
-            &rule.path,
-            "--mode",
-            rule.mode.as_str(),
-        ];
+        let mut arguments = vec!["rule", "add", namespace, &rule.path];
+        arguments.extend(rule.mode.arguments());
         if let Some(pattern) = &rule.pattern {
             arguments.extend(["--match", pattern]);
         }
         if let Some(target) = &rule.target {
             arguments.extend(["--target", target]);
+        }
+        if let Some(names_file) = &rule.names_file {
+            arguments.extend(["--names-file", names_file]);
         }
         self.call::<Ignored>(&arguments).map(drop)
     }
@@ -174,6 +175,9 @@ impl Control {
         let mut arguments = vec!["rule", "remove", namespace, &rule.path];
         if let Some(pattern) = &rule.pattern {
             arguments.extend(["--match", pattern]);
+        }
+        if let Some(names_file) = &rule.names_file {
+            arguments.extend(["--names-file", names_file]);
         }
         self.call::<Ignored>(&arguments).map(drop)
     }
@@ -215,6 +219,83 @@ echo '{"status":"ok","result":{"namespace":{"rules":[{"path":"/p","mode":"ro"}]}
         assert_eq!(rules.unwrap()[0].mode, ShareMode::Ro);
     }
 
+    fn arguments_received_by_the_tool(name: &str, call: impl FnOnce(&Control)) -> String {
+        let root = std::env::temp_dir().join(format!("voidport-{name}-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let tool = root.join("isolated-vm-file-server");
+        let received = root.join("received");
+        fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$*\" > {}\necho '{{\"status\":\"ok\",\"result\":{{}}}}'\n",
+                received.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        call(&Control::file_server(&tool));
+        let arguments = fs::read_to_string(&received).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        arguments
+    }
+
+    fn allowlist() -> Rule {
+        Rule {
+            path: "/nix/.ro-store".into(),
+            mode: ShareMode::Immutable,
+            pattern: None,
+            target: Some("/nix/store".into()),
+            names_file: Some("/closure/store-paths".into()),
+        }
+    }
+
+    #[test]
+    fn an_allowlist_rule_is_added_immutable_with_its_names_file() {
+        let arguments = arguments_received_by_the_tool("add-allowlist", |control| {
+            control.add_rule("ns", &allowlist()).unwrap();
+        });
+        assert_eq!(
+            arguments,
+            "ctl --json rule add ns /nix/.ro-store --immutable --target /nix/store \
+             --names-file /closure/store-paths"
+        );
+    }
+
+    #[test]
+    fn a_rule_of_any_other_mode_is_added_with_that_mode() {
+        for (mode, name) in [
+            (ShareMode::Rw, "rw"),
+            (ShareMode::Ro, "ro"),
+            (ShareMode::Hidden, "hidden"),
+        ] {
+            let rule = Rule {
+                path: "/p".into(),
+                mode,
+                pattern: None,
+                target: None,
+                names_file: None,
+            };
+            let arguments = arguments_received_by_the_tool(&format!("add-{name}"), |control| {
+                control.add_rule("ns", &rule).unwrap();
+            });
+            assert_eq!(
+                arguments,
+                format!("ctl --json rule add ns /p --mode {name}")
+            );
+        }
+    }
+
+    #[test]
+    fn an_allowlist_rule_is_removed_by_its_names_file() {
+        let arguments = arguments_received_by_the_tool("remove-allowlist", |control| {
+            control.remove_rule("ns", &allowlist()).unwrap();
+        });
+        assert_eq!(
+            arguments,
+            "ctl --json rule remove ns /nix/.ro-store --names-file /closure/store-paths"
+        );
+    }
+
     #[test]
     fn the_replies_of_the_server_are_read_as_it_writes_them() {
         let resolved: Envelope<Resolved> = serde_json::from_str(
@@ -232,6 +313,21 @@ echo '{"status":"ok","result":{"namespace":{"rules":[{"path":"/p","mode":"ro"}]}
             }
         );
 
+        let immutable: Envelope<Resolved> = serde_json::from_str(
+            r#"{"status":"ok","result":{"reply":"resolution","resolution":{"kind":"host","mode":"immutable","host_path":"/nix/store/abc-listed"}}}"#,
+        )
+        .unwrap();
+        let Envelope::Ok { result } = immutable else {
+            panic!("an ok envelope")
+        };
+        assert_eq!(
+            result.resolution,
+            Resolution::Host {
+                mode: ShareMode::Immutable,
+                host_path: "/nix/store/abc-listed".into()
+            }
+        );
+
         let shown: Envelope<Shown> = serde_json::from_str(
             r#"{"status":"ok","result":{"reply":"namespace","namespace":{"name":"share","rules":[{"path":"/p","mode":"rw","target":"/p"},{"path":"/p","mode":"hidden","match":".env*"}]}}}"#,
         )
@@ -240,6 +336,20 @@ echo '{"status":"ok","result":{"namespace":{"rules":[{"path":"/p","mode":"ro"}]}
             panic!("an ok envelope")
         };
         assert_eq!(result.namespace.rules[1].pattern.as_deref(), Some(".env*"));
+
+        let allowlisted: Envelope<Shown> = serde_json::from_str(
+            r#"{"status":"ok","result":{"reply":"namespace","namespace":{"name":"vm","rules":[{"path":"/p","mode":"rw","target":"/p"},{"path":"/nix/.ro-store","mode":"immutable","target":"/nix/store","names_file":"/closure/store-paths"}]}}}"#,
+        )
+        .unwrap();
+        let Envelope::Ok { result } = allowlisted else {
+            panic!("an ok envelope")
+        };
+        assert_eq!(result.namespace.rules[0].names_file, None);
+        assert_eq!(result.namespace.rules[1].mode, ShareMode::Immutable);
+        assert_eq!(
+            result.namespace.rules[1].names_file.as_deref(),
+            Some("/closure/store-paths")
+        );
 
         let empty: Envelope<Shown> = serde_json::from_str(
             r#"{"status":"ok","result":{"reply":"namespace","namespace":{"name":"x","auth":"none"}}}"#,

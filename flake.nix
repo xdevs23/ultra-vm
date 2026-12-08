@@ -157,23 +157,32 @@
               guestModules,
               specialArgs,
             }:
-            (nixpkgs-guest.lib.nixosSystem {
-              inherit system;
-              specialArgs = self.nixosModules.foundrixSpecialArgs // specialArgs // { inherit ftlproxy; };
-              modules = [
-                microvm.nixosModules.microvm
-                self.nixosModules.guest
-                ./guest/gpu.nix
-                {
-                  isolatedVm = {
-                    voidport = voidportPackage;
-                    voidportTag = voidportVirtio.tag;
-                    qemu = qemuPackage;
-                  };
-                }
-              ]
-              ++ guestModules;
-            }).config.microvm.declaredRunner;
+            let
+              nixos = nixpkgs-guest.lib.nixosSystem {
+                inherit system;
+                specialArgs = self.nixosModules.foundrixSpecialArgs // specialArgs // { inherit ftlproxy; };
+                modules = [
+                  microvm.nixosModules.microvm
+                  self.nixosModules.guest
+                  ./guest/gpu.nix
+                  {
+                    isolatedVm = {
+                      voidport = voidportPackage;
+                      voidportTag = voidportVirtio.tag;
+                      qemu = qemuPackage;
+                    };
+                  }
+                ]
+                ++ guestModules;
+              };
+              regInfo = nixos.pkgs.closureInfo { rootPaths = [ nixos.config.system.build.toplevel ]; };
+            in
+            {
+              runner = nixos.config.microvm.declaredRunner;
+              inherit regInfo;
+              storePaths = "${regInfo}/store-paths";
+              inherit (nixos.config.isolatedVm) hostStore reservedPaths;
+            };
 
           toolset =
             {
@@ -197,7 +206,10 @@
                   } "$@"
               '';
 
-              attach = crates.attach configName;
+              attach = crates.attach {
+                inherit configName;
+                inherit (plain.guestSystem) reservedPaths;
+              };
 
               manager = pkgs.symlinkJoin {
                 name = "isolated-vm-manager";
@@ -224,7 +236,7 @@
                 {
                   name,
                   role,
-                  runner,
+                  guest,
                   launchExtension,
                 }:
                 substituted {
@@ -250,7 +262,12 @@
                     "@role@" = role;
                     "@name@" = name;
                     "@launchExtension@" = launchExtension;
-                    "@runner@" = "${runner}";
+                    "@runner@" = "${guest.runner}";
+                    "@regInfo@" = "${guest.regInfo}";
+                    "@storePaths@" = guest.storePaths;
+                    "@hostStore@" = guest.hostStore;
+                    "@storeDir@" = builtins.storeDir;
+                    "@reservedPaths@" = lib.escapeShellArgs guest.reservedPaths;
                     "@attach@" = lib.getExe attach;
                     "@supervise@" = lib.getExe supervise;
                     "@cidProbe@" = "${./host/vsock-cid.py}";
@@ -275,12 +292,14 @@
                   launchExtension ? null,
                 }:
                 let
-                  runner = guest { inherit guestModules specialArgs; };
+                  built = guest { inherit guestModules specialArgs; };
                 in
                 {
-                  guest = runner;
+                  guest = built.runner;
+                  guestSystem = built;
                   launcher = launcher {
-                    inherit name runner;
+                    inherit name;
+                    guest = built;
                     role = "project";
                     launchExtension = lib.optionalString (launchExtension != null) (lib.getExe launchExtension);
                   };
@@ -296,7 +315,7 @@
                 isolated-vm-lend = launcher {
                   name = "isolated-vm-lend";
                   role = "auxiliary";
-                  runner = plain.guest;
+                  guest = plain.guestSystem;
                   launchExtension = "";
                 };
                 isolated-vm-attach = attach;

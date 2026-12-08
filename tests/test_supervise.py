@@ -126,7 +126,7 @@ echo "$$" > {self.keeper_pid}
         supervisor = subprocess.Popen(
             [self.bash, str(supervisor_script), str(self.vm), str(self.vm / "data"),
              str(runner.parent), str(self.registry), "vm", str(self.base), "42", "49194",
-             "namespace", "project", "49195", "127.0.0.1:0"],
+             "namespace", "store-namespace", "project", "49195", "127.0.0.1:0"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
         )
         if supervisor.stderr is not None:
@@ -180,14 +180,16 @@ exit 1""")
     def test_a_file_server_keeper_that_ends_while_the_vm_runs_is_started_again(self):
         ended_once = self.base / "ended-once"
         keeper = self.file_server(keep=f"""
-echo "$2 $3 $4" > {self.starts}
+shift
+echo "$*" > {self.starts}
 [ -e {ended_once} ] && read -r _ < {self.never_written}
 touch {ended_once}
 exit 1""")
         supervisor = self.supervise(self.blocking_broker(), keeper)
         exited = os.pidfd_open(supervisor.pid)
         self.addCleanup(os.close, exited)
-        kept = f"namespace {self.vm / 'namespace-rules'} 1024\n".encode()
+        kept = (f"namespace {self.vm / 'namespace-rules'} 1024"
+                f" store-namespace {self.vm / 'store-rules'}\n").encode()
         with open(self.starts, "r+b", buffering=0) as starts, \
                 open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
             for _ in range(2):

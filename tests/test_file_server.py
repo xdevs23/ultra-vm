@@ -144,6 +144,51 @@ class FileServerTests(unittest.TestCase):
         shown = self.ctl("namespace", "show", vm["namespace"])
         return sorted(rule["path"] for rule in shown["result"]["namespace"]["rules"])
 
+    def rules_of(self, namespace):
+        return self.ctl("namespace", "show", namespace)["result"]["namespace"]["rules"]
+
+    def resolve(self, namespace, path):
+        return self.ctl("resolve", namespace, path)["result"]["resolution"]
+
+    def host_store_vm(self):
+        host_store = self.base / "host-store"
+        for name in ("0000-listed-by-path", "1111-listed-by-name", "2222-unlisted"):
+            (host_store / name).mkdir(parents=True, exist_ok=True)
+        names = self.base / "store-paths"
+        names.write_text(f"{host_store / '0000-listed-by-path'}\n1111-listed-by-name\n")
+        vm = self.new_vm()
+        store_rules = vm["dir"] / "store-rules"
+        store_rules.write_text(f"immutable\t/nix/.ro-store\t{host_store}\t{names}\n")
+        vm["store_namespace"] = self.tool_run("name", vm["id"]).stdout.strip()
+        vm["extra"] = [vm["store_namespace"], str(store_rules)]
+        return vm, host_store
+
+    def assert_only_the_shares_of_the_launch(self, vm):
+        self.assertEqual(
+            self.rules_of(vm["namespace"]),
+            [{"path": str(self.shared), "mode": "rw", "target": str(self.shared)}],
+        )
+
+    def assert_host_store(self, vm, host_store):
+        self.assertEqual(
+            self.rules_of(vm["store_namespace"]),
+            [
+                {"path": "/nix/.ro-store", "mode": "immutable", "target": str(host_store),
+                 "names_file": str(self.base / "store-paths")},
+            ],
+        )
+        for name in ("0000-listed-by-path", "1111-listed-by-name"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.resolve(vm["store_namespace"], f"/nix/.ro-store/{name}"),
+                    {"kind": "host", "mode": "immutable", "host_path": str(host_store / name)},
+                )
+        for name in ("2222-unlisted", "3333-never-on-the-host"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.resolve(vm["store_namespace"], f"/nix/.ro-store/{name}"), {"kind": "absent"}
+                )
+
     def vsock_ports(self):
         return [
             listener["endpoint"].rpartition(":")[2]
@@ -177,7 +222,7 @@ class FileServerTests(unittest.TestCase):
 
     def keep(self, vm, port):
         keeper = subprocess.Popen(
-            ["bash", str(self.tool), "keep", vm["namespace"], str(vm["rules"]), port],
+            ["bash", str(self.tool), "keep", vm["namespace"], str(vm["rules"]), port, *vm["extra"]],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=self.env,
         )
         self.holders.append(keeper)
@@ -203,16 +248,16 @@ class FileServerTests(unittest.TestCase):
         namespace = self.tool_run("name", vm_id).stdout.strip()
         return {
             "id": vm_id, "dir": directory, "rules": rules, "namespace": namespace,
-            "holder": holder,
+            "holder": holder, "extra": [],
         }
 
     def join(self, vm, tool=None):
         return self.tool_run(
-            "join", str(vm["dir"]), vm["namespace"], str(vm["rules"]), tool=tool
+            "join", str(vm["dir"]), vm["namespace"], str(vm["rules"]), *vm["extra"], tool=tool
         )
 
     def leave(self, vm, tool=None):
-        return self.tool_run("leave", vm["namespace"], tool=tool)
+        return self.tool_run("leave", vm["namespace"], *vm["extra"][::2], tool=tool)
 
     def tool_root(self, server_dir=None):
         link = (server_dir or self.server_dir) / "tool"
@@ -630,6 +675,78 @@ echo PASS
             capture_output=True, text=True, timeout=70,
         )
         self.assertIn("PASS", result.stdout, result.stdout + result.stderr)
+
+    def test_a_vm_joins_with_its_shares_and_its_host_store_in_separate_namespaces(self):
+        vm, host_store = self.host_store_vm()
+        joined = self.join(vm)
+        self.assertEqual(joined.returncode, 0, joined.stderr)
+        self.assertEqual(self.namespaces(), sorted([vm["namespace"], vm["store_namespace"]]))
+        self.assert_only_the_shares_of_the_launch(vm)
+        self.assert_host_store(vm, host_store)
+
+    def test_a_rule_added_to_the_share_namespace_leaves_the_host_store_namespace_untouched(self):
+        vm, host_store = self.host_store_vm()
+        self.assertEqual(self.join(vm).returncode, 0)
+        store_before = self.ctl("namespace", "show", vm["store_namespace"])
+        added = self.tool_run(
+            "ctl", "rule", "add", vm["namespace"], "/mnt/runtime-test",
+            "--mode", "ro", "--target", str(self.shared),
+        )
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertIn("/mnt/runtime-test", [rule["path"] for rule in self.rules_of(vm["namespace"])])
+        self.assertEqual(self.ctl("namespace", "show", vm["store_namespace"]), store_before)
+        self.assert_host_store(vm, host_store)
+
+    def test_a_server_that_ended_keeps_both_namespaces_of_a_running_vm(self):
+        vm, host_store = self.host_store_vm()
+        port = self.join(vm).stdout.strip()
+        self.end_server()
+        keeper = self.keep(vm, port)
+        self.assertEqual(keeper.stdout.readline().strip(), port)
+        self.assertEqual(self.namespaces(), sorted([vm["namespace"], vm["store_namespace"]]))
+        self.assert_only_the_shares_of_the_launch(vm)
+        self.assert_host_store(vm, host_store)
+
+    def test_a_vm_whose_namespaces_the_server_lost_gets_both_back(self):
+        vm, host_store = self.host_store_vm()
+        port = self.join(vm).stdout.strip()
+        self.end_server()
+        (self.server_dir / "state.toml").unlink()
+        keeper = self.keep(vm, port)
+        self.assertEqual(keeper.stdout.readline().strip(), port)
+        self.assertEqual(self.namespaces(), sorted([vm["namespace"], vm["store_namespace"]]))
+        self.assert_only_the_shares_of_the_launch(vm)
+        self.assert_host_store(vm, host_store)
+
+    def test_a_vm_that_leaves_takes_both_its_namespaces_along(self):
+        vm, _ = self.host_store_vm()
+        other = self.new_vm()
+        self.join(vm)
+        self.join(other)
+        self.assertEqual(self.leave(vm).returncode, 0)
+        self.assertEqual(self.namespaces(), [other["namespace"]])
+        self.assertEqual(self.leave(other).returncode, 0)
+        self.assertFalse(self.server_running())
+
+    def test_a_join_whose_host_store_rules_fail_leaves_neither_namespace_behind(self):
+        good = self.new_vm()
+        self.join(good)
+        bad, _ = self.host_store_vm()
+        store_rules = Path(bad["extra"][1])
+        store_rules.write_text(store_rules.read_text() * 2)
+        self.assertNotEqual(self.join(bad).returncode, 0)
+        self.assertTrue(self.server_running())
+        self.assertEqual(self.namespaces(), [good["namespace"]])
+
+    def test_a_namespace_without_its_rules_file_is_refused(self):
+        vm, _ = self.host_store_vm()
+        for command in (
+            ("join", str(vm["dir"]), vm["namespace"], str(vm["rules"]), vm["store_namespace"]),
+            ("keep", vm["namespace"], str(vm["rules"]), "1024", vm["store_namespace"]),
+        ):
+            with self.subTest(command=command[0]):
+                self.assertNotEqual(self.tool_run(*command).returncode, 0)
+        self.assertFalse(self.server_running())
 
     def test_leaving_without_a_server_is_harmless(self):
         self.assertEqual(self.leave(self.new_vm()).returncode, 0)

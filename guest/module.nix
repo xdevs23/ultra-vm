@@ -4,6 +4,7 @@
   lib,
   pkgs,
   modulesPath,
+  utils,
   foundrixModules,
   ...
 }:
@@ -17,6 +18,12 @@ let
   runtimeTag = "ivm-runtime";
   deviceTag = cfg.voidportTag;
   runtimeDir = cfg.runtimeDir;
+  runtimeMountOptions = [
+    "trans=virtio"
+    "version=9p2000.L"
+    "msize=65536"
+    "ro"
+  ];
 
   reportDir = "/run/isolated-vm";
   reportVariables = lib.mapAttrs (_: name: "${reportDir}/${name}.json") {
@@ -161,6 +168,16 @@ let
     fi
   '';
 
+  reservedPathFunction = ''
+    _reserved() {
+      for _store_path in ${lib.escapeShellArgs cfg.reservedPaths}; do
+        case "$1" in "$_store_path" | "$_store_path"/*) return 0 ;; esac
+        case "$_store_path" in "$1"/*) return 0 ;; esac
+      done
+      [ "$1" = / ]
+    }
+  '';
+
   voidportMountScript = pkgs.writeShellScript "isolated-vm-voidport-mount" ''
     set -eu
 
@@ -235,7 +252,10 @@ let
     _dio=""
     [ "''${ISOLATED_VM_DIRECT_IO:-none}" != "none" ] && _dio="--direct-io"
 
+    ${reservedPathFunction}
+
     _declared() {
+      _reserved "$1" && return 0
       while read -r _sub _ _; do
         [ -n "$_sub" ] || continue
         [ "$1" = "$_sub" ] && return 0
@@ -324,6 +344,7 @@ let
     }
 
     _umount() {
+      _reserved "$1" && return 0
       ${pkgs.systemd}/bin/systemctl stop "$(_unit_for "$1")" >/dev/null 2>&1 || true
       for _mounted in "$1" "${fileShareStaging}$1"; do
         if ${pkgs.util-linux}/bin/mountpoint -q "$_mounted"; then
@@ -380,6 +401,40 @@ let
   trimScript = pkgs.writeShellScript "isolated-vm-trim" ''
     set -eu
     ${pkgs.util-linux}/bin/fstrim /nix/.rw-store 2>/dev/null || true
+  '';
+
+  hostStoreMountScript = ''
+    _bootstrap=/run/ivm-bootstrap
+    /bin/mkdir -p "$_bootstrap"
+    trap '/bin/umount "$_bootstrap" 2>/dev/null || true; /bin/rmdir "$_bootstrap" 2>/dev/null || true' EXIT
+    /bin/mount -t 9p -o ${lib.concatStringsSep "," runtimeMountOptions} ${runtimeTag} "$_bootstrap"
+    _store_namespace=$(. "$_bootstrap/env" && printf '%s' "''${ISOLATED_VM_STORE_NAMESPACE-}")
+    : "''${_store_namespace:?the bootstrap env did not carry a store namespace}"
+    /bin/umount "$_bootstrap"
+
+    /bin/udevadm settle || echo "isolated-vm: udev did not settle" >&2
+    # systemd loads virtiofs in PID 1 of a QEMU guest, before udevd listens, and
+    # coldplug cannot replay the add event of a virtiofs instance, so the device
+    # is probed again to hand the event to 60-voidport.rules.
+    for _instance in /sys/fs/virtiofs/*; do
+      [ -r "$_instance/tag" ] || continue
+      read -r _tag < "$_instance/tag"
+      [ "$_tag" = ${deviceTag} ] || continue
+      _device=$(cd -P "$_instance/device" && printf '%s' "''${PWD##*/}")
+      echo "$_device" > /sys/bus/virtio/drivers/virtiofs/unbind
+      echo "$_device" > /sys/bus/virtio/drivers/virtiofs/bind
+    done
+    /bin/udevadm settle || echo "isolated-vm: udev did not settle" >&2
+    set -- /sys/bus/virtio/drivers/voidport/virtio*
+    if [ ! -e "$1" ]; then
+      echo "isolated-vm: no virtio device is bound to the voidport module;" \
+        "the host did not attach the ${deviceTag} device or 60-voidport.rules did not bind it" >&2
+      exit 1
+    fi
+
+    /bin/mkdir -p /sysroot${cfg.hostStore}
+    /bin/mount -i -t voidport "$_store_namespace" /sysroot${cfg.hostStore} \
+      -o tag=${deviceTag},path=${cfg.hostStore},immutable
   '';
 
   sessionScript = pkgs.writeShellScript "isolated-vm-session" ''
@@ -449,6 +504,25 @@ in
       description = "QEMU build that runs the VM, with the vhost-user-fs-pci DAX window, MSI-X for vhost-user devices and the IO-APIC EOI locking that the VM relies on.";
     };
 
+    hostStore = lib.mkOption {
+      type = lib.types.str;
+      default = "/nix/.ro-store";
+      readOnly = true;
+      description = "Where the VM mounts the host store paths of its own closure, read-only and immutable, as the lower layer of the Nix store. The same path names them in the namespace of the VM.";
+    };
+
+    reservedPaths = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [
+        builtins.storeDir
+        cfg.hostStore
+        config.microvm.writableStoreOverlay
+      ];
+      defaultText = lib.literalExpression "[ builtins.storeDir config.isolatedVm.hostStore config.microvm.writableStoreOverlay ]";
+      readOnly = true;
+      description = "Paths that make up the Nix store of the VM. No share may be mounted at, beneath or above one of them.";
+    };
+
     runtimeDir = lib.mkOption {
       type = lib.types.str;
       default = "/run/isolated-vm-host";
@@ -513,9 +587,9 @@ in
         }
       ];
 
-      storeOnDisk = true;
+      storeOnDisk = false;
 
-      storeDiskType = "erofs";
+      registerClosure = false;
 
       shares = [ ];
 
@@ -582,16 +656,51 @@ in
     fileSystems.${runtimeDir} = {
       device = runtimeTag;
       fsType = "9p";
-      options = [
-        "trans=virtio"
-        "version=9p2000.L"
-        "msize=65536"
-        "ro"
-        "x-systemd.after=systemd-modules-load.service"
-      ];
+      options = runtimeMountOptions ++ [ "x-systemd.after=systemd-modules-load.service" ];
     };
 
-    fileSystems."/nix/.rw-store".options = [ "noatime" ];
+    fileSystems.${config.microvm.writableStoreOverlay}.options = [ "noatime" ];
+
+    fileSystems.${builtins.storeDir}.overlay.lowerdir = lib.mkForce [ cfg.hostStore ];
+
+    systemd.units."${utils.escapeSystemdPath cfg.hostStore}.mount.d/10-keep-on-shutdown.conf".text = ''
+      [Unit]
+      DefaultDependencies=false
+    '';
+
+    boot.initrd.kernelModules = [ "voidport" ];
+
+    boot.initrd.services.udev.packages = config.boot.extraModulePackages;
+
+    boot.initrd.systemd.services.isolated-vm-ro-store =
+      let
+        storeMount = "${utils.escapeSystemdPath "/sysroot${builtins.storeDir}"}.mount";
+      in
+      {
+        description = "isolated-vm host store paths";
+        unitConfig = {
+          DefaultDependencies = false;
+          RequiresMountsFor = [ "/sysroot" ];
+        };
+        after = [
+          "sysroot.mount"
+          "systemd-modules-load.service"
+          "systemd-udev-trigger.service"
+        ];
+        before = [
+          storeMount
+          "initrd-find-nixos-closure.service"
+        ];
+        requiredBy = [
+          storeMount
+          "initrd-find-nixos-closure.service"
+        ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = hostStoreMountScript;
+      };
 
     boot.kernelModules = [ "ptp_kvm" ];
 
@@ -849,6 +958,29 @@ in
     ];
 
     nix.settings.build-dir = "/nix/.rw-store/build";
+
+    systemd.services.isolated-vm-nix-db = lib.mkIf config.nix.enable {
+      description = "Register the store paths of the VM closure";
+      unitConfig.RequiresMountsFor = [
+        runtimeDir
+        builtins.storeDir
+      ];
+      before = [
+        "nix-daemon.service"
+        "isolated-vm-guest-service.service"
+        "isolated-vm-session.service"
+        "multi-user.target"
+      ];
+      requiredBy = [ "nix-daemon.service" ];
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        ${config.nix.package.out}/bin/nix-store --load-db < ${runtimeDir}/registration
+      '';
+    };
 
     boot.kernel.sysctl = {
       "vm.dirty_background_bytes" = 256 * 1024 * 1024;

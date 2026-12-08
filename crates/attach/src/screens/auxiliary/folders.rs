@@ -27,6 +27,7 @@ impl Namespace {
             },
             pattern: None,
             target: Some(folder.path.clone()),
+            names_file: None,
         }
     }
 
@@ -60,12 +61,28 @@ enum Check {
     Directory,
 }
 
+const RESERVED_FOR_THE_VM_STORE: &str =
+    "a path the VM reserves for its Nix store, or a folder above one";
+
+fn vm_store_paths() -> impl Iterator<Item = &'static Path> {
+    env!("ISOLATED_VM_RESERVED_PATHS").split(':').map(Path::new)
+}
+
+fn overlaps_the_vm_store(path: &Path) -> bool {
+    vm_store_paths().any(|reserved| path.starts_with(reserved) || reserved.starts_with(path))
+}
+
 fn check(path: &str) -> Check {
     if path.is_empty() {
         return Check::Empty;
     }
     if !path.starts_with('/') {
         return Check::Problem("an absolute path, starting with /");
+    }
+    if overlaps_the_vm_store(Path::new(path))
+        || std::fs::canonicalize(path).is_ok_and(|resolved| overlaps_the_vm_store(&resolved))
+    {
+        return Check::Problem(RESERVED_FOR_THE_VM_STORE);
     }
     match std::fs::metadata(path) {
         Err(_) => Check::Problem("nothing at this path on this host"),
@@ -449,6 +466,46 @@ mod tests {
             Check::Problem(_)
         ));
         assert_eq!(check(&dir.display().to_string()), Check::Directory);
+    }
+
+    #[test]
+    fn a_store_path_of_the_vm_what_lies_beneath_it_and_every_folder_above_it_are_refused() {
+        let reserved = Check::Problem(RESERVED_FOR_THE_VM_STORE);
+        for store_path in vm_store_paths() {
+            let store_path = store_path.display().to_string();
+            let (parent, name) = store_path.rsplit_once('/').unwrap();
+            for path in [
+                store_path.clone(),
+                format!("{store_path}/"),
+                format!("{store_path}/sub"),
+                format!("{parent}//{name}"),
+                format!("{parent}/./{name}/sub"),
+                parent.to_owned(),
+                "/".to_owned(),
+            ] {
+                assert_eq!(check(&path), reserved, "{path}");
+            }
+            assert_eq!(
+                check(&format!("{store_path}-lookalike-{}", std::process::id())),
+                Check::Problem("nothing at this path on this host")
+            );
+        }
+        let dir = scratch("outside-store");
+        assert_eq!(check(&dir.display().to_string()), Check::Directory);
+    }
+
+    #[test]
+    fn a_symlink_to_a_store_path_of_the_vm_is_refused() {
+        let dir = scratch("store-link");
+        let link = dir.join("store");
+        let present = vm_store_paths()
+            .find(|store_path| store_path.is_dir())
+            .unwrap();
+        std::os::unix::fs::symlink(present, &link).unwrap();
+        assert_eq!(
+            check(&link.display().to_string()),
+            Check::Problem(RESERVED_FOR_THE_VM_STORE)
+        );
     }
 
     #[test]

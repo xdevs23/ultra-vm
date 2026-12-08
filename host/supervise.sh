@@ -9,10 +9,11 @@ PROJECT="$6"
 VSOCK_CID="$7"
 HOSTDO_PORT="$8"
 NAMESPACE="$9"
-ROLE="${10}"
-SHARE_PORT="${11}"
-SHARE_LISTEN="${12}"
-EXPORT_RECORD=("${@:13:1}")
+STORE_NAMESPACE="${10}"
+ROLE="${11}"
+SHARE_PORT="${12}"
+SHARE_LISTEN="${13}"
+EXPORT_RECORD=("${@:14:1}")
 
 cd "$VM_DIR"
 
@@ -38,7 +39,7 @@ reap() {
 
   if [ -n "$NAMESPACE_JOINED" ]; then
     NAMESPACE_JOINED=""
-    @fileServer@ leave "$NAMESPACE" || true
+    @fileServer@ leave "$NAMESPACE" "$STORE_NAMESPACE" || true
   fi
 
   if [ -n "$QEMU_PID" ] && [ -f "$VM_DIR/handed-off" ]; then
@@ -65,7 +66,8 @@ exit_not_up() {
   exit 1
 }
 
-FILE_SERVER_PORT="$(@fileServer@ join "$VM_DIR" "$NAMESPACE" "$VM_DIR/namespace-rules")" || {
+FILE_SERVER_PORT="$(@fileServer@ join "$VM_DIR" \
+  "$NAMESPACE" "$VM_DIR/namespace-rules" "$STORE_NAMESPACE" "$VM_DIR/store-rules")" || {
   echo "supervise: the file server did not come up" >&2
   @fileServer@ log 10 >&2
   exit 1
@@ -76,6 +78,7 @@ printf "ISOLATED_VM_VSOCK_PORT='%s'\n" "$FILE_SERVER_PORT" >> "$DATA_DIR/env"
 start_file_server_keeper() {
   @setpriv@ --pdeathsig=TERM @fileServer@ keep \
     "$NAMESPACE" "$VM_DIR/namespace-rules" "$FILE_SERVER_PORT" \
+    "$STORE_NAMESPACE" "$VM_DIR/store-rules" \
     >/dev/null 2>>"$VM_DIR/file-server.log" &
   KEEPER_PID=$!
 }

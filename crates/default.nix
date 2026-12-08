@@ -63,7 +63,7 @@ in
   };
 
   attach =
-    configName:
+    { configName, reservedPaths }:
     crate {
       name = "isolated-vm-attach";
       crates = [
@@ -77,7 +77,10 @@ in
         "registry"
       ];
       meta.mainProgram = "isolated-vm-attach";
-      env.ISOLATED_VM_CONFIG_NAME = configName;
+      env = {
+        ISOLATED_VM_CONFIG_NAME = configName;
+        ISOLATED_VM_RESERVED_PATHS = lib.concatStringsSep ":" reservedPaths;
+      };
     };
 
   manager = crate {

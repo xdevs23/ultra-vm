@@ -124,6 +124,7 @@ class VmGcRootTests(unittest.TestCase):
         directory, result = self.launch("supervised")
         self.assertEqual(result.returncode, 0, result.stderr)
         (directory / "data").mkdir()
+        (directory / "handed-off").touch()
         runner = self.base / "runner/bin"
         runner.mkdir(parents=True)
         executable = runner / "microvm-run"
@@ -160,7 +161,7 @@ class VmGcRootTests(unittest.TestCase):
         result = subprocess.run(
             ["bash", str(script), str(directory), str(directory / "data"),
              str(runner.parent), str(registry), "supervised", str(self.base),
-             "42", "49194", "namespace", "project", "50218", "127.0.0.1"],
+             "42", "49194", "namespace", "store-namespace", "project", "50218", "127.0.0.1"],
             env=self.env, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

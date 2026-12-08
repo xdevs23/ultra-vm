@@ -264,11 +264,26 @@ if [ -n "$signing_key" ]; then
   emit_env ISOLATED_VM_GPG_SIGNINGKEY "$signing_key"
 fi
 
+VM_STORE_PATHS=(@reservedPaths@)
+overlaps_vm_store() {
+  local _path _store_path
+  _path="$(realpath -m -s -- "$1")"
+  for _store_path in "${VM_STORE_PATHS[@]}"; do
+    case "$_path" in "$_store_path" | "$_store_path"/*) return 0 ;; esac
+    case "$_store_path" in "$_path"/*) return 0 ;; esac
+  done
+  [ "$_path" = / ]
+}
+
 SHARES=()
 add_share() {
   check_path "$1" "graft source"
   check_path "$2" "graft mountpoint"
   check_path "${5:-$1}" "graft namespace path"
+  if overlaps_vm_store "$2"; then
+    echo "$PROG: ERROR: cannot mount $1 at $2, which overlaps the Nix store of the VM. Choose a destination outside it." >&2
+    exit 1
+  fi
   SHARES+=("$1|$2|$3|${4:-core}|${5:-$1}")
 }
 
@@ -367,10 +382,19 @@ SHARE_PORT=$((50176 + VSOCK_CID))
 NAMESPACE="$(@fileServer@ name "$VM_ID")"
 VOIDPORT_CTL="$(@fileServer@ socket)"
 emit_env ISOLATED_VM_NAMESPACE "$NAMESPACE"
+STORE_NAMESPACE="$(@fileServer@ name "$VM_ID")"
+emit_env ISOLATED_VM_STORE_NAMESPACE "$STORE_NAMESPACE"
+
+rule_line() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${3-}" "${4-}"; }
+
+rule_line immutable @hostStore@ @storeDir@ "@storePaths@" > "$VM_DIR/store-rules"
 
 RULES_FILE="$VM_DIR/namespace-rules"
 : > "$RULES_FILE"
-add_rule() { printf '%s\t%s\t%s\n' "$1" "$2" "${3-}" >> "$RULES_FILE"; }
+add_rule() { rule_line "$@" >> "$RULES_FILE"; }
+
+cp "@regInfo@/registration" "$DATA_DIR/registration"
+chmod 644 "$DATA_DIR/registration"
 
 declare -A _graft_modes=()
 for _s in "${SHARES[@]}"; do
@@ -400,6 +424,10 @@ for _af in "${AUX_FOLDERS[@]}"; do
   IFS='|' read -r _af_src _ _af_mode <<< "$_af"
   if [ ! -d "$_af_src" ]; then
     echo "$PROG: WARNING: skipping the folder $_af_src: it is not a directory on this host." >&2
+    continue
+  fi
+  if overlaps_vm_store "$_af_src" || overlaps_vm_store "$(readlink -f -- "$_af_src")"; then
+    echo "$PROG: WARNING: skipping the folder $_af_src: it overlaps the Nix store of the VM." >&2
     continue
   fi
   add_rule "$_af_mode" "$_af_src" "$_af_src"
@@ -619,7 +647,7 @@ echo "$PROG: booting ${AUX_NAME:-$PROJECT} (id $VM_ID) ..." >&2
 setsid @supervise@ \
   "$VM_DIR" "$DATA_DIR" "$RUNNER" \
   "$RUN_BASE/vms/$VM_ID.json" "$VM_ID" "$PROJECT" "$VSOCK_CID" \
-  "$HOSTDO_PORT" "$NAMESPACE" "$ROLE" "$SHARE_PORT" "$SHARE_LISTEN" \
+  "$HOSTDO_PORT" "$NAMESPACE" "$STORE_NAMESPACE" "$ROLE" "$SHARE_PORT" "$SHARE_LISTEN" \
   ${EXPORT_RECORD[@]+"${EXPORT_RECORD[@]}"} \
   </dev/null >"$VM_DIR/supervise.log" 2>&1 &
 VM_PID=$!
