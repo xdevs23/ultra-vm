@@ -14,20 +14,18 @@ pub fn for_share(
     namespace_path: &str,
     host_path: &str,
     mode: Mode,
-    allowed: ShareMode,
 ) -> Vec<Rule> {
     let share = Rule {
         path: host_path.to_owned(),
-        mode: share_mode(mode, allowed),
+        mode: share_mode(mode),
         pattern: None,
         target: Some(host_path.to_owned()),
-        names_file: None,
     };
     let mut beneath: Vec<Rule> = vm_rules
         .iter()
         .filter(|rule| {
             within(&rule.path, namespace_path)
-                && (rule.path != namespace_path || narrows_its_path(rule))
+                && (rule.path != namespace_path || rule.pattern.is_some())
         })
         .map(|rule| Rule {
             path: moved(&rule.path, namespace_path, host_path),
@@ -38,7 +36,7 @@ pub fn for_share(
             ..rule.clone()
         })
         .collect();
-    beneath.sort_by_key(|rule| (rule.path.len(), narrows_its_path(rule)));
+    beneath.sort_by_key(|rule| rule.path.len());
     std::iter::once(share).chain(beneath).collect()
 }
 
@@ -60,22 +58,13 @@ pub fn changes(present: &[Rule], wanted: &[Rule]) -> (Vec<Rule>, Vec<Rule>) {
         .filter(|rule| !wanted.contains(rule))
         .cloned()
         .collect();
-    removed.sort_by_key(|rule| {
-        (
-            std::cmp::Reverse(rule.path.len()),
-            rule.target.is_some() && rule.names_file.is_none(),
-        )
-    });
+    removed.sort_by_key(|rule| (std::cmp::Reverse(rule.path.len()), rule.target.is_some()));
     let added = wanted
         .iter()
         .filter(|rule| !present.contains(rule))
         .cloned()
         .collect();
     (removed, added)
-}
-
-fn narrows_its_path(rule: &Rule) -> bool {
-    rule.pattern.is_some() || rule.names_file.is_some()
 }
 
 fn moved(path: &str, from: &str, to: &str) -> String {
@@ -95,11 +84,10 @@ fn moved(path: &str, from: &str, to: &str) -> String {
     }
 }
 
-fn share_mode(mode: Mode, allowed: ShareMode) -> ShareMode {
-    match (mode, allowed) {
-        (_, ShareMode::Immutable) => ShareMode::Immutable,
-        (Mode::Ro, _) => ShareMode::Ro,
-        (Mode::Rw, _) => ShareMode::Rw,
+fn share_mode(mode: Mode) -> ShareMode {
+    match mode {
+        Mode::Ro => ShareMode::Ro,
+        Mode::Rw => ShareMode::Rw,
     }
 }
 
@@ -113,18 +101,7 @@ mod tests {
             mode,
             pattern: pattern.map(Into::into),
             target: target.map(Into::into),
-            names_file: None,
         }
-    }
-
-    fn store_rules() -> [Rule; 2] {
-        [
-            rule("/nix/store", ShareMode::Rw, None, Some("/vms/a/nix-store")),
-            Rule {
-                names_file: Some("/closure/store-paths".into()),
-                ..rule("/nix/store", ShareMode::Immutable, None, Some("/nix/store"))
-            },
-        ]
     }
 
     fn vm_namespace() -> Vec<Rule> {
@@ -156,13 +133,7 @@ mod tests {
 
     #[test]
     fn a_share_carries_the_rules_beneath_it_and_nothing_beside_it() {
-        let rules = for_share(
-            &vm_namespace(),
-            "/home/u/p",
-            "/home/u/p",
-            Mode::Rw,
-            ShareMode::Rw,
-        );
+        let rules = for_share(&vm_namespace(), "/home/u/p", "/home/u/p", Mode::Rw);
         let paths: Vec<(&str, ShareMode)> = rules
             .iter()
             .map(|rule| (rule.path.as_str(), rule.mode))
@@ -182,13 +153,7 @@ mod tests {
 
     #[test]
     fn a_read_only_share_makes_everything_beneath_it_read_only() {
-        let rules = for_share(
-            &vm_namespace(),
-            "/home/u",
-            "/home/u",
-            Mode::Ro,
-            ShareMode::Rw,
-        );
+        let rules = for_share(&vm_namespace(), "/home/u", "/home/u", Mode::Ro);
         assert!(rules.iter().all(|rule| rule.mode != ShareMode::Rw));
         assert!(
             rules
@@ -204,7 +169,7 @@ mod tests {
             rule("/data", ShareMode::Rw, None, Some("/srv/data")),
             rule("/data/private", ShareMode::Hidden, None, None),
         ];
-        let rules = for_share(&vm, "/data", "/srv/data", Mode::Rw, ShareMode::Rw);
+        let rules = for_share(&vm, "/data", "/srv/data", Mode::Rw);
         assert_eq!(rules[0].path, "/srv/data");
         assert_eq!(rules[1].path, "/srv/data/private");
     }
@@ -212,14 +177,8 @@ mod tests {
     #[test]
     fn withdrawing_a_nested_share_keeps_what_its_parent_hides_beneath_it() {
         let vm = vm_namespace();
-        let parent = for_share(&vm, "/home/u/p", "/home/u/p", Mode::Ro, ShareMode::Rw);
-        let nested = for_share(
-            &vm,
-            "/home/u/p/vendor",
-            "/home/u/p/vendor",
-            Mode::Rw,
-            ShareMode::Rw,
-        );
+        let parent = for_share(&vm, "/home/u/p", "/home/u/p", Mode::Ro);
+        let nested = for_share(&vm, "/home/u/p/vendor", "/home/u/p/vendor", Mode::Rw);
         let both = combined([
             ("/home/u/p/vendor", nested.as_slice()),
             ("/home/u/p", parent.as_slice()),
@@ -247,79 +206,6 @@ mod tests {
         let (removed, added) = changes(&[], &present);
         assert!(removed.is_empty());
         assert_eq!(added, present);
-    }
-
-    #[test]
-    fn a_share_above_the_store_keeps_its_allowlist_after_its_base_graft() {
-        let [base, allowlist] = store_rules();
-        for shared in ["/nix", "/"] {
-            let rules = for_share(&store_rules(), shared, shared, Mode::Ro, ShareMode::Rw);
-            assert_eq!(
-                rules[1..],
-                [
-                    Rule {
-                        mode: ShareMode::Ro,
-                        ..base.clone()
-                    },
-                    allowlist.clone(),
-                ],
-                "sharing {shared}"
-            );
-        }
-    }
-
-    #[test]
-    fn sharing_the_store_itself_keeps_its_allowlist() {
-        let [_, allowlist] = store_rules();
-        let rules = for_share(
-            &store_rules(),
-            "/nix/store",
-            "/nix/store",
-            Mode::Ro,
-            ShareMode::Rw,
-        );
-        assert_eq!(
-            rules,
-            [
-                rule("/nix/store", ShareMode::Ro, None, Some("/nix/store")),
-                allowlist,
-            ]
-        );
-    }
-
-    #[test]
-    fn sharing_a_path_the_allowlist_admits_keeps_it_immutable() {
-        let listed = "/nix/store/abc-listed";
-        let rules = for_share(
-            &store_rules(),
-            listed,
-            listed,
-            Mode::Ro,
-            ShareMode::Immutable,
-        );
-        assert_eq!(
-            rules,
-            [rule(listed, ShareMode::Immutable, None, Some(listed))]
-        );
-    }
-
-    #[test]
-    fn an_allowlist_is_added_after_its_base_graft_and_removed_before_it() {
-        let [base, allowlist] = store_rules();
-        let wanted = for_share(
-            &[allowlist.clone(), base.clone()],
-            "/nix",
-            "/nix",
-            Mode::Rw,
-            ShareMode::Rw,
-        );
-        let (removed, added) = changes(&[], &wanted);
-        assert!(removed.is_empty());
-        assert_eq!(added[1..], [base.clone(), allowlist.clone()]);
-
-        let (removed, added) = changes(&[base.clone(), allowlist.clone()], &[]);
-        assert_eq!(removed, [allowlist, base]);
-        assert!(added.is_empty());
     }
 
     #[test]

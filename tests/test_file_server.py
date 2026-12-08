@@ -144,47 +144,6 @@ class FileServerTests(unittest.TestCase):
         shown = self.ctl("namespace", "show", vm["namespace"])
         return sorted(rule["path"] for rule in shown["result"]["namespace"]["rules"])
 
-    def resolve(self, vm, path):
-        return self.ctl("resolve", vm["namespace"], path)["result"]["resolution"]
-
-    def store_allowlist_vm(self):
-        guest_built = self.base / "guest-built"
-        guest_built.mkdir()
-        host_store = self.base / "host-store"
-        for name in ("0000-listed-by-path", "1111-listed-by-name", "2222-unlisted"):
-            (host_store / name).mkdir(parents=True)
-        names = self.base / "store-paths"
-        names.write_text(f"{host_store / '0000-listed-by-path'}\n1111-listed-by-name\n")
-        vm = self.new_vm()
-        vm["rules"].write_text(
-            f"rw\t/nix/store\t{guest_built}\t\n"
-            f"immutable\t/nix/store\t{host_store}\t{names}\n"
-        )
-        return vm, guest_built, host_store
-
-    def assert_store_allowlist(self, vm, guest_built, host_store):
-        shown = self.ctl("namespace", "show", vm["namespace"])
-        self.assertEqual(
-            shown["result"]["namespace"]["rules"],
-            [
-                {"path": "/nix/store", "mode": "rw", "target": str(guest_built)},
-                {"path": "/nix/store", "mode": "immutable", "target": str(host_store),
-                 "names_file": str(self.base / "store-paths")},
-            ],
-        )
-        for name in ("0000-listed-by-path", "1111-listed-by-name"):
-            with self.subTest(name=name):
-                self.assertEqual(
-                    self.resolve(vm, f"/nix/store/{name}"),
-                    {"kind": "host", "mode": "immutable", "host_path": str(host_store / name)},
-                )
-        for name in ("2222-unlisted", "3333-built-in-the-guest"):
-            with self.subTest(name=name):
-                self.assertEqual(
-                    self.resolve(vm, f"/nix/store/{name}"),
-                    {"kind": "host", "mode": "rw", "host_path": str(guest_built / name)},
-                )
-
     def vsock_ports(self):
         return [
             listener["endpoint"].rpartition(":")[2]
@@ -671,29 +630,6 @@ echo PASS
             capture_output=True, text=True, timeout=70,
         )
         self.assertIn("PASS", result.stdout, result.stdout + result.stderr)
-
-    def test_an_immutable_names_file_admits_only_the_listed_children_over_the_base_rule(self):
-        vm, guest_built, host_store = self.store_allowlist_vm()
-        joined = self.join(vm)
-        self.assertEqual(joined.returncode, 0, joined.stderr)
-        self.assert_store_allowlist(vm, guest_built, host_store)
-
-    def test_a_server_that_ended_keeps_the_immutable_names_file_rules_of_a_running_vm(self):
-        vm, guest_built, host_store = self.store_allowlist_vm()
-        port = self.join(vm).stdout.strip()
-        self.end_server()
-        keeper = self.keep(vm, port)
-        self.assertEqual(keeper.stdout.readline().strip(), port)
-        self.assert_store_allowlist(vm, guest_built, host_store)
-
-    def test_a_vm_whose_namespace_the_server_lost_gets_its_immutable_names_file_rules_back(self):
-        vm, guest_built, host_store = self.store_allowlist_vm()
-        port = self.join(vm).stdout.strip()
-        self.end_server()
-        (self.server_dir / "state.toml").unlink()
-        keeper = self.keep(vm, port)
-        self.assertEqual(keeper.stdout.readline().strip(), port)
-        self.assert_store_allowlist(vm, guest_built, host_store)
 
     def test_leaving_without_a_server_is_harmless(self):
         self.assertEqual(self.leave(self.new_vm()).returncode, 0)

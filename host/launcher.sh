@@ -101,11 +101,7 @@ cleanup() {
     echo "$PROG: last supervisor log lines:" >&2
     tail -20 "$VM_DIR/supervise.log" >&2 || true
   fi
-  if [ -n "$VM_PID" ]; then
-    kill -- "-$VM_PID" 2>/dev/null || true
-    wait "$VM_PID" 2>/dev/null || true
-  fi
-  chmod -R u+rwX "$VM_DIR/nix-store" 2>/dev/null || true
+  [ -n "$VM_PID" ] && kill -- "-$VM_PID" 2>/dev/null || true
   rm -rf "$VM_DIR" 2>/dev/null || true
   [ -n "$REGISTRY_FILE" ] && rm -f "$REGISTRY_FILE" 2>/dev/null || true
 }
@@ -268,29 +264,16 @@ if [ -n "$signing_key" ]; then
   emit_env ISOLATED_VM_GPG_SIGNINGKEY "$signing_key"
 fi
 
-in_nix_store() {
-  case "$1" in
-    /nix/store | /nix/store/*) return 0 ;;
-  esac
-  return 1
-}
-
 SHARES=()
 add_share() {
-  local _ns="${5:-$1}"
   check_path "$1" "graft source"
   check_path "$2" "graft mountpoint"
-  if in_nix_store "$2"; then
-    echo "$PROG: ERROR: cannot mount $1 at $2: /nix/store is reserved for the VM Nix store. Mount outside /nix/store or set a destination outside /nix/store." >&2
-    exit 1
-  fi
-  in_nix_store "$_ns" && _ns="/run/host-store-mounts$_ns"
-  check_path "$_ns" "graft namespace path"
-  SHARES+=("$1|$2|$3|${4:-core}|$_ns")
+  check_path "${5:-$1}" "graft namespace path"
+  SHARES+=("$1|$2|$3|${4:-core}|${5:-$1}")
 }
 
 if [ -n "$TI_ROOT" ] && [ -d "$TI_ROOT" ]; then
-  add_share "$TI_ROOT" /run/host-terminfo ro core /run/host-terminfo
+  add_share "$TI_ROOT" /run/host-terminfo ro
 fi
 
 EXTENSION_RULES=()
@@ -387,15 +370,7 @@ emit_env ISOLATED_VM_NAMESPACE "$NAMESPACE"
 
 RULES_FILE="$VM_DIR/namespace-rules"
 : > "$RULES_FILE"
-add_rule() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${3-}" "${4-}" >> "$RULES_FILE"; }
-
-mkdir -p "$VM_DIR/nix-store"
-chmod 755 "$VM_DIR/nix-store"
-add_rule rw /nix/store "$VM_DIR/nix-store"
-add_rule immutable /nix/store /nix/store "@storePaths@"
-
-cp "@regInfo@/registration" "$DATA_DIR/registration"
-chmod 644 "$DATA_DIR/registration"
+add_rule() { printf '%s\t%s\t%s\n' "$1" "$2" "${3-}" >> "$RULES_FILE"; }
 
 declare -A _graft_modes=()
 for _s in "${SHARES[@]}"; do
@@ -415,10 +390,6 @@ for _s in "${SHARES[@]}"; do
 done
 for _er in "${EXTENSION_RULES[@]}"; do
   IFS='|' read -r _er_mode _er_path _er_target <<< "$_er"
-  if in_nix_store "$_er_path" || in_nix_store "$(realpath -m -s -- "$_er_path")"; then
-    echo "$PROG: ERROR: launch extension rule for $_er_path conflicts with /nix/store, which is reserved for the VM Nix store." >&2
-    exit 1
-  fi
   add_rule "$_er_mode" "$_er_path" "$_er_target"
 done
 for _cp in "${CONFIG_PATHS[@]}"; do
@@ -429,10 +400,6 @@ for _af in "${AUX_FOLDERS[@]}"; do
   IFS='|' read -r _af_src _ _af_mode <<< "$_af"
   if [ ! -d "$_af_src" ]; then
     echo "$PROG: WARNING: skipping the folder $_af_src: it is not a directory on this host." >&2
-    continue
-  fi
-  if in_nix_store "$_af_src" || in_nix_store "$(readlink -f -- "$_af_src")"; then
-    echo "$PROG: WARNING: skipping the folder $_af_src: /nix/store is reserved for the VM Nix store." >&2
     continue
   fi
   add_rule "$_af_mode" "$_af_src" "$_af_src"

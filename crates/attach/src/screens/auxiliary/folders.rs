@@ -27,7 +27,6 @@ impl Namespace {
             },
             pattern: None,
             target: Some(folder.path.clone()),
-            names_file: None,
         }
     }
 
@@ -61,23 +60,12 @@ enum Check {
     Directory,
 }
 
-const NIX_STORE: &str = "/nix/store";
-
-fn in_nix_store(path: &Path) -> bool {
-    path.starts_with(NIX_STORE)
-}
-
 fn check(path: &str) -> Check {
     if path.is_empty() {
         return Check::Empty;
     }
     if !path.starts_with('/') {
         return Check::Problem("an absolute path, starting with /");
-    }
-    if in_nix_store(Path::new(path))
-        || std::fs::canonicalize(path).is_ok_and(|resolved| in_nix_store(&resolved))
-    {
-        return Check::Problem("/nix/store is reserved for the VM Nix store");
     }
     match std::fs::metadata(path) {
         Err(_) => Check::Problem("nothing at this path on this host"),
@@ -461,37 +449,6 @@ mod tests {
             Check::Problem(_)
         ));
         assert_eq!(check(&dir.display().to_string()), Check::Directory);
-    }
-
-    #[test]
-    fn the_nix_store_and_everything_beneath_it_is_refused() {
-        let reserved = Check::Problem("/nix/store is reserved for the VM Nix store");
-        for path in [
-            "/nix/store",
-            "/nix/store/",
-            "/nix/store/sub",
-            "/nix//store",
-            "/nix/./store/sub",
-        ] {
-            assert_eq!(check(path), reserved, "{path}");
-        }
-        assert_eq!(
-            check("/nix/storehouse"),
-            Check::Problem("nothing at this path on this host")
-        );
-        let dir = scratch("outside-store");
-        assert_eq!(check(&dir.display().to_string()), Check::Directory);
-    }
-
-    #[test]
-    fn a_symlink_into_the_nix_store_is_refused() {
-        let dir = scratch("store-link");
-        let link = dir.join("store");
-        std::os::unix::fs::symlink(NIX_STORE, &link).unwrap();
-        assert_eq!(
-            check(&link.display().to_string()),
-            Check::Problem("/nix/store is reserved for the VM Nix store")
-        );
     }
 
     #[test]

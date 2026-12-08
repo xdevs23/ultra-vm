@@ -157,37 +157,23 @@
               guestModules,
               specialArgs,
             }:
-            let
-              nixos = nixpkgs-guest.lib.nixosSystem {
-                inherit system;
-                specialArgs =
-                  self.nixosModules.foundrixSpecialArgs
-                  // specialArgs
-                  // {
-                    inherit ftlproxy microvm;
-                    voidportKernelModuleFor = voidport.lib.kernelModuleFor;
+            (nixpkgs-guest.lib.nixosSystem {
+              inherit system;
+              specialArgs = self.nixosModules.foundrixSpecialArgs // specialArgs // { inherit ftlproxy; };
+              modules = [
+                microvm.nixosModules.microvm
+                self.nixosModules.guest
+                ./guest/gpu.nix
+                {
+                  isolatedVm = {
+                    voidport = voidportPackage;
+                    voidportTag = voidportVirtio.tag;
+                    qemu = qemuPackage;
                   };
-                modules = [
-                  microvm.nixosModules.microvm
-                  self.nixosModules.guest
-                  ./guest/gpu.nix
-                  {
-                    isolatedVm = {
-                      voidport = voidportPackage;
-                      voidportTag = voidportVirtio.tag;
-                      qemu = qemuPackage;
-                    };
-                  }
-                ]
-                ++ guestModules;
-              };
-              regInfo = nixos.pkgs.closureInfo { rootPaths = [ nixos.config.system.build.toplevel ]; };
-            in
-            {
-              runner = nixos.config.microvm.declaredRunner;
-              inherit regInfo;
-              storePaths = "${regInfo}/store-paths";
-            };
+                }
+              ]
+              ++ guestModules;
+            }).config.microvm.declaredRunner;
 
           toolset =
             {
@@ -238,7 +224,7 @@
                 {
                   name,
                   role,
-                  guest,
+                  runner,
                   launchExtension,
                 }:
                 substituted {
@@ -264,9 +250,7 @@
                     "@role@" = role;
                     "@name@" = name;
                     "@launchExtension@" = launchExtension;
-                    "@runner@" = "${guest.runner}";
-                    "@storePaths@" = guest.storePaths;
-                    "@regInfo@" = "${guest.regInfo}";
+                    "@runner@" = "${runner}";
                     "@attach@" = lib.getExe attach;
                     "@supervise@" = lib.getExe supervise;
                     "@cidProbe@" = "${./host/vsock-cid.py}";
@@ -291,14 +275,12 @@
                   launchExtension ? null,
                 }:
                 let
-                  built = guest { inherit guestModules specialArgs; };
+                  runner = guest { inherit guestModules specialArgs; };
                 in
                 {
-                  guest = built.runner;
-                  inherit (built) regInfo storePaths;
+                  guest = runner;
                   launcher = launcher {
-                    inherit name;
-                    guest = built;
+                    inherit name runner;
                     role = "project";
                     launchExtension = lib.optionalString (launchExtension != null) (lib.getExe launchExtension);
                   };
@@ -314,10 +296,7 @@
                 isolated-vm-lend = launcher {
                   name = "isolated-vm-lend";
                   role = "auxiliary";
-                  guest = {
-                    runner = plain.guest;
-                    inherit (plain) regInfo storePaths;
-                  };
+                  runner = plain.guest;
                   launchExtension = "";
                 };
                 isolated-vm-attach = attach;
@@ -351,7 +330,6 @@
           voidport.nixosModules.guest
           ./guest/module.nix
         ];
-        disabledModules = [ "${microvm}/nixos-modules/microvm/mounts.nix" ];
       };
 
       formatter = lib.genAttrs systems (system: nixpkgs.legacyPackages.${system}.nixfmt);
