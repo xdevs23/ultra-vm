@@ -5,6 +5,8 @@
   pkgs,
   modulesPath,
   foundrixModules,
+  microvm,
+  voidportKernelModuleFor,
   ...
 }:
 
@@ -17,6 +19,16 @@ let
   runtimeTag = "ivm-runtime";
   deviceTag = cfg.voidportTag;
   runtimeDir = cfg.runtimeDir;
+  runtimeMountOptions = [
+    "trans=virtio"
+    "version=9p2000.L"
+    "msize=65536"
+    "ro"
+  ];
+  storeVolume = "/nix/.rw-store";
+
+  inherit (import "${microvm}/lib" { inherit lib; }) defaultFsType withDriveLetters;
+  voidportKernelModule = voidportKernelModuleFor pkgs config.boot.kernelPackages.kernel;
 
   reportDir = "/run/isolated-vm";
   reportVariables = lib.mapAttrs (_: name: "${reportDir}/${name}.json") {
@@ -86,17 +98,17 @@ let
     ${loadEnv}
 
     if ! ${pkgs.util-linux}/bin/mountpoint -q /root; then
-      mkdir -p /nix/.rw-store/root
-      cp -a /root/. /nix/.rw-store/root/ 2>/dev/null || true
-      chmod 700 /nix/.rw-store/root
-      ${pkgs.util-linux}/bin/mount --bind /nix/.rw-store/root /root
+      mkdir -p ${storeVolume}/root
+      cp -a /root/. ${storeVolume}/root/ 2>/dev/null || true
+      chmod 700 ${storeVolume}/root
+      ${pkgs.util-linux}/bin/mount --bind ${storeVolume}/root /root
     fi
 
     if ! ${pkgs.util-linux}/bin/mountpoint -q /tmp; then
-      mkdir -p /nix/.rw-store/tmp
-      cp -a /tmp/. /nix/.rw-store/tmp/ 2>/dev/null || true
-      chmod 1777 /nix/.rw-store/tmp
-      ${pkgs.util-linux}/bin/mount --bind /nix/.rw-store/tmp /tmp
+      mkdir -p ${storeVolume}/tmp
+      cp -a /tmp/. ${storeVolume}/tmp/ 2>/dev/null || true
+      chmod 1777 ${storeVolume}/tmp
+      ${pkgs.util-linux}/bin/mount --bind ${storeVolume}/tmp /tmp
     fi
 
     if [ -n "''${ISOLATED_VM_HOSTNAME:-}" ]; then
@@ -161,10 +173,19 @@ let
     fi
   '';
 
+  inStoreFunction = ''
+    _in_store() {
+      case "$1" in /nix/store | /nix/store/*) return 0 ;; esac
+      return 1
+    }
+  '';
+
   voidportMountScript = pkgs.writeShellScript "isolated-vm-voidport-mount" ''
     set -eu
 
     ${loadEnv}
+
+    ${inStoreFunction}
 
     : "''${ISOLATED_VM_NAMESPACE:?the bootstrap env did not carry a namespace}"
     url="voidport+virtio://${deviceTag}/@''${ISOLATED_VM_NAMESPACE}"
@@ -193,6 +214,10 @@ let
     _n=0
     while read -r _subpath _mountpoint _caching _type _mode; do
       [ -n "$_subpath" ] || continue
+      if _in_store "$_subpath" || _in_store "$_mountpoint"; then
+        echo "isolated-vm: skipping the share $_subpath on $_mountpoint inside /nix/store" >&2
+        continue
+      fi
       if ${pkgs.util-linux}/bin/mountpoint -q "$_mountpoint"; then
         _n=$((_n + 1)); continue
       fi
@@ -235,7 +260,10 @@ let
     _dio=""
     [ "''${ISOLATED_VM_DIRECT_IO:-none}" != "none" ] && _dio="--direct-io"
 
+    ${inStoreFunction}
+
     _declared() {
+      _in_store "$1" && return 0
       while read -r _sub _ _; do
         [ -n "$_sub" ] || continue
         [ "$1" = "$_sub" ] && return 0
@@ -324,6 +352,7 @@ let
     }
 
     _umount() {
+      _in_store "$1" && return 0
       ${pkgs.systemd}/bin/systemctl stop "$(_unit_for "$1")" >/dev/null 2>&1 || true
       for _mounted in "$1" "${fileShareStaging}$1"; do
         if ${pkgs.util-linux}/bin/mountpoint -q "$_mounted"; then
@@ -379,7 +408,31 @@ let
 
   trimScript = pkgs.writeShellScript "isolated-vm-trim" ''
     set -eu
-    ${pkgs.util-linux}/bin/fstrim /nix/.rw-store 2>/dev/null || true
+    ${pkgs.util-linux}/bin/fstrim ${storeVolume} 2>/dev/null || true
+  '';
+
+  storeMountScript = ''
+    _bootstrap=/run/ivm-bootstrap
+    /bin/mkdir -p "$_bootstrap"
+    trap '/bin/umount "$_bootstrap" 2>/dev/null || true; /bin/rmdir "$_bootstrap" 2>/dev/null || true' EXIT
+    /bin/mount -t 9p -o ${lib.concatStringsSep "," runtimeMountOptions} ${runtimeTag} "$_bootstrap"
+    _namespace=$(. "$_bootstrap/env" && printf '%s' "''${ISOLATED_VM_NAMESPACE-}")
+    _direct_io=$(. "$_bootstrap/env" && printf '%s' "''${ISOLATED_VM_DIRECT_IO:-none}")
+    : "''${_namespace:?the bootstrap env did not carry a namespace}"
+
+    /bin/udevadm settle --timeout=30 \
+      || echo "isolated-vm: udev did not settle within 30 seconds" >&2
+    set -- /sys/bus/virtio/drivers/voidport/virtio*
+    if [ ! -e "$1" ]; then
+      echo "isolated-vm: udev settled, but no virtio device is bound to the voidport module;" \
+        "the host did not attach the ${deviceTag} device or 60-voidport.rules did not bind it" >&2
+      exit 1
+    fi
+
+    _opts="tag=${deviceTag},path=/nix/store"
+    [ "$_direct_io" = all ] && _opts="$_opts,direct_io"
+    /bin/mkdir -p /sysroot/nix/store
+    /bin/mount -i -t voidport "$_namespace" /sysroot/nix/store -o "$_opts"
   '';
 
   sessionScript = pkgs.writeShellScript "isolated-vm-session" ''
@@ -513,20 +566,20 @@ in
         }
       ];
 
-      storeOnDisk = true;
+      storeOnDisk = false;
 
-      storeDiskType = "erofs";
+      registerClosure = false;
 
       shares = [ ];
 
       volumes = [
         {
-          mountPoint = "/nix/.rw-store";
+          mountPoint = storeVolume;
           image = "store-rw.img";
           size = 262144;
         }
       ];
-      writableStoreOverlay = "/nix/.rw-store";
+      writableStoreOverlay = null;
 
       mem = 4096;
       vcpu = 4;
@@ -579,19 +632,75 @@ in
       };
     };
 
-    fileSystems.${runtimeDir} = {
-      device = runtimeTag;
-      fsType = "9p";
-      options = [
-        "trans=virtio"
-        "version=9p2000.L"
-        "msize=65536"
-        "ro"
-        "x-systemd.after=systemd-modules-load.service"
-      ];
-    };
+    fileSystems = lib.mkMerge [
+      (lib.listToAttrs (
+        map (
+          {
+            label,
+            mountPoint,
+            letter,
+            fsType ? defaultFsType,
+            ...
+          }:
+          lib.nameValuePair mountPoint {
+            inherit fsType;
+            device = if label != null then "/dev/disk/by-label/${label}" else "/dev/vd${letter}";
+          }
+        ) (lib.filter ({ mountPoint, ... }: mountPoint != null) (withDriveLetters config.microvm))
+      ))
+      {
+        "/" = lib.mkDefault {
+          device = "rootfs";
+          fsType = "tmpfs";
+          options = [ "size=50%,mode=0755" ];
+          neededForBoot = true;
+        };
 
-    fileSystems."/nix/.rw-store".options = [ "noatime" ];
+        ${storeVolume} = {
+          options = [ "noatime" ];
+          neededForBoot = true;
+        };
+
+        ${runtimeDir} = {
+          device = runtimeTag;
+          fsType = "9p";
+          options = runtimeMountOptions ++ [ "x-systemd.after=systemd-modules-load.service" ];
+        };
+      }
+    ];
+
+    systemd.units."nix-store.mount.d/10-keep-on-shutdown.conf".text = ''
+      [Unit]
+      DefaultDependencies=false
+    '';
+
+    boot.initrd.kernelModules = [ "voidport" ];
+
+    boot.initrd.services.udev.packages = [ voidportKernelModule ];
+
+    boot.initrd.systemd.services.isolated-vm-nix-store = {
+      description = "isolated-vm Nix store";
+      unitConfig = {
+        DefaultDependencies = false;
+        RequiresMountsFor = [ "/sysroot" ];
+      };
+      after = [
+        "sysroot.mount"
+        "systemd-udev-trigger.service"
+        "systemd-modules-load.service"
+      ];
+      before = [
+        "initrd-fs.target"
+        "initrd-find-nixos-closure.service"
+      ];
+      wantedBy = [ "initrd-fs.target" ];
+      requiredBy = [ "initrd-find-nixos-closure.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = storeMountScript;
+    };
 
     boot.kernelModules = [ "ptp_kvm" ];
 
@@ -621,12 +730,12 @@ in
 
     systemd.tmpfiles.rules = [
       "d /run/wlproxy 0700 root root -"
-      "d /nix/.rw-store/build 0755 root root -"
+      "d ${storeVolume}/build 0755 root root -"
     ];
 
     systemd.services.isolated-vm-trim = {
       description = "isolated-vm disk trim";
-      unitConfig.RequiresMountsFor = [ "/nix/.rw-store" ];
+      unitConfig.RequiresMountsFor = [ storeVolume ];
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${trimScript}";
@@ -651,7 +760,7 @@ in
         ISOLATED_VM_SESSION_START = "${sessionStart}";
         ISOLATED_VM_SESSION_TOKEN = "${runtimeDir}/session-token";
         ISOLATED_VM_CLIPBOARD_SOCKET = "/run/wlproxy/wlproxy.sock";
-        ISOLATED_VM_STORE_VOLUME = config.microvm.writableStoreOverlay;
+        ISOLATED_VM_STORE_VOLUME = storeVolume;
         ISOLATED_VM_NIX = "${config.nix.package}/bin/nix";
         ISOLATED_VM_TRIM = "${trimScript}";
         ISOLATED_VM_SESSION_PROGRAMS = lib.concatStringsSep ":" cfg.session.programs;
@@ -762,7 +871,7 @@ in
       ];
       unitConfig.RequiresMountsFor = [
         runtimeDir
-        "/nix/.rw-store"
+        storeVolume
       ];
       serviceConfig = {
         Type = "oneshot";
@@ -848,7 +957,45 @@ in
       "flakes"
     ];
 
-    nix.settings.build-dir = "/nix/.rw-store/build";
+    nix.settings.build-dir = "${storeVolume}/build";
+
+    nix.settings.build-users-group = "";
+    nix.nrBuildUsers = 0;
+
+    nix.settings.auto-optimise-store = false;
+    nix.optimise.automatic = false;
+
+    systemd.services.nix-daemon.enable = true;
+    systemd.sockets.nix-daemon.enable = true;
+
+    systemd.services.isolated-vm-nix-db = lib.mkIf config.nix.enable {
+      description = "Register initial isolated-vm Nix store paths";
+      unitConfig.RequiresMountsFor = [
+        runtimeDir
+        "/nix/store"
+      ];
+      before = [
+        "nix-daemon.service"
+        "isolated-vm-guest-service.service"
+        "isolated-vm-session.service"
+        "multi-user.target"
+      ];
+      requiredBy = [
+        "nix-daemon.service"
+      ];
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        if [ ! -r ${runtimeDir}/registration ]; then
+          echo "isolated-vm: missing ${runtimeDir}/registration; cannot register Nix store paths" >&2
+          exit 1
+        fi
+        ${config.nix.package.out}/bin/nix-store --load-db < ${runtimeDir}/registration
+      '';
+    };
 
     boot.kernel.sysctl = {
       "vm.dirty_background_bytes" = 256 * 1024 * 1024;

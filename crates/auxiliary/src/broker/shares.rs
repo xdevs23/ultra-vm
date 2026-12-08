@@ -85,6 +85,7 @@ mod tests {
                 mode: ShareMode::Ro,
                 pattern: None,
                 target: Some(host_path.into()),
+                names_file: None,
             }],
             carrier: None,
         }

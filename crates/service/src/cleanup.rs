@@ -12,12 +12,11 @@ use std::thread::{self, JoinHandle};
 
 const NIX: &str = "ISOLATED_VM_NIX";
 const TRIM: &str = "ISOLATED_VM_TRIM";
-const STORE: &str = "ISOLATED_VM_STORE_VOLUME";
+const NIX_STORE: &str = "/nix/store";
 
 pub struct Tools {
     nix: PathBuf,
     trim: PathBuf,
-    store: PathBuf,
 }
 
 #[derive(Debug)]
@@ -94,12 +93,11 @@ impl Tools {
         Ok(Tools {
             nix: configured(NIX)?,
             trim: configured(TRIM)?,
-            store: configured(STORE)?,
         })
     }
 
     fn collect_garbage(&self, max: Option<u64>) -> Result<CleanupOutcome, CleanupError> {
-        let before = Volume::read(self.store.clone());
+        let before = Volume::read(PathBuf::from(NIX_STORE));
         let limit = max
             .into_iter()
             .flat_map(|max| ["--max".into(), max.to_string().into()]);
@@ -108,16 +106,14 @@ impl Tools {
             .chain(limit)
             .collect();
         run(&self.nix, &gc)?;
-        let failed = [
-            run(&self.nix, &["store".into(), "optimise".into()]),
-            run(&self.trim, &[]),
-        ]
-        .into_iter()
-        .filter_map(|step| step.err().map(CleanupFailure::from))
-        .collect();
+        let failed = run(&self.trim, &[])
+            .err()
+            .map(CleanupFailure::from)
+            .into_iter()
+            .collect();
         Ok(CleanupOutcome::Collected {
             before,
-            after: Volume::read(self.store.clone()),
+            after: Volume::read(PathBuf::from(NIX_STORE)),
             failed,
         })
     }
