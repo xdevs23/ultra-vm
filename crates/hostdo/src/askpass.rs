@@ -170,6 +170,7 @@ impl Asked<'_> {
                 return Ok(false);
             }
             match exchange.await_reply::<PromptReply, _>(&watches) {
+                Ok(Awaited::Status(_)) => continue,
                 Ok(Awaited::Replied(reply)) => return self.take_reply(reply),
                 Ok(Awaited::Interrupted(Wake::Stopping)) => return Ok(false),
                 Ok(Awaited::Interrupted(Wake::InboxChanged)) => {

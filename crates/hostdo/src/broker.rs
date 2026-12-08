@@ -140,7 +140,8 @@ pub fn serve<S: Read + Write + AsFd>(
         }
         Some(server) => match ask_approval_server(server, &pending, socket) {
             Ok(decision) => decision,
-            Err(error) => {
+            Err(ApprovalServerError::Guest(error)) => return Err(error),
+            Err(ApprovalServerError::Exchange(error)) => {
                 log!("hostdo-broker: {id}: {error}");
                 return frame::write_frame(
                     socket,
@@ -209,23 +210,175 @@ fn await_decision<S: AsFd>(inbox: &Inbox, id: &str, socket: &S) -> io::Result<Op
 }
 
 #[derive(Clone, Copy)]
-struct GuestLeft;
+enum Guest {
+    Left,
+    Writable,
+}
 
-fn ask_approval_server<S: AsFd>(
+enum ApprovalServerError {
+    Exchange(ExchangeError),
+    Guest(io::Error),
+}
+
+impl From<ExchangeError> for ApprovalServerError {
+    fn from(error: ExchangeError) -> Self {
+        Self::Exchange(error)
+    }
+}
+
+fn ask_approval_server<S: Write + AsFd>(
     server: &Path,
     pending: &Pending,
-    socket: &S,
-) -> Result<Option<Decision>, ExchangeError> {
+    socket: &mut S,
+) -> Result<Option<Decision>, ApprovalServerError> {
     let mut exchange = approval_socket::Exchange::start(server, pending)?;
-    let guest = Watch {
-        fd: socket.as_fd(),
-        events: guest_left(),
-        cause: GuestLeft,
+    let mut relay = StatusRelay::default();
+    let verdict = {
+        let mut guest = NonBlocking::enable(socket).map_err(ApprovalServerError::Guest)?;
+        loop {
+            let awaited = {
+                let fd = guest.as_fd();
+                let mut watches = vec![Watch {
+                    fd,
+                    events: guest_left(),
+                    cause: Guest::Left,
+                }];
+                if relay.has_unsent() {
+                    watches.push(Watch {
+                        fd,
+                        events: PollFlags::POLLOUT,
+                        cause: Guest::Writable,
+                    });
+                }
+                exchange.await_reply::<CommandVerdict, _>(&watches)?
+            };
+            let flushed = match awaited {
+                Awaited::Status(status) => {
+                    relay.queue(status.display_text().to_owned());
+                    relay.flush(&mut *guest)
+                }
+                Awaited::Interrupted(Guest::Writable) => relay.flush(&mut *guest),
+                Awaited::Interrupted(Guest::Left) => return Ok(None),
+                Awaited::Replied(verdict) => break verdict,
+            }
+            .map_err(ApprovalServerError::Guest)?;
+            if matches!(flushed, Flushed::GuestLeft) {
+                return Ok(None);
+            }
+        }
     };
-    Ok(match exchange.await_reply::<CommandVerdict, _>(&[guest])? {
-        Awaited::Replied(verdict) => Some(verdict.into()),
-        Awaited::Interrupted(GuestLeft) => None,
-    })
+    // The frames written after this one must start on a frame boundary.
+    match socket.write_all(relay.unsent_frame()) {
+        Ok(()) => Ok(Some(verdict.into())),
+        Err(error) if guest_gone(&error) || error.kind() == io::ErrorKind::WriteZero => Ok(None),
+        Err(error) => Err(ApprovalServerError::Guest(error)),
+    }
+}
+
+// Keeps a socket non-blocking while borrowed and restores its blocking mode when dropped.
+struct NonBlocking<'socket, S: AsFd> {
+    socket: &'socket mut S,
+    original: OFlag,
+}
+
+impl<'socket, S: AsFd> NonBlocking<'socket, S> {
+    fn enable(socket: &'socket mut S) -> io::Result<Self> {
+        let original = OFlag::from_bits_retain(fcntl(socket.as_fd(), FcntlArg::F_GETFL)?);
+        fcntl(
+            socket.as_fd(),
+            FcntlArg::F_SETFL(original | OFlag::O_NONBLOCK),
+        )?;
+        Ok(Self { socket, original })
+    }
+}
+
+impl<S: AsFd> std::ops::Deref for NonBlocking<'_, S> {
+    type Target = S;
+
+    fn deref(&self) -> &S {
+        self.socket
+    }
+}
+
+impl<S: AsFd> std::ops::DerefMut for NonBlocking<'_, S> {
+    fn deref_mut(&mut self) -> &mut S {
+        self.socket
+    }
+}
+
+impl<S: AsFd> Drop for NonBlocking<'_, S> {
+    fn drop(&mut self) {
+        if let Err(error) = fcntl(self.socket.as_fd(), FcntlArg::F_SETFL(self.original)) {
+            log!("hostdo-broker: the guest socket stays non-blocking: {error}");
+        }
+    }
+}
+
+enum Flushed {
+    All,
+    Blocked,
+    GuestLeft,
+}
+
+// Relays approval status to a guest that may stop reading: holds at most the frame being written
+// and the latest status not yet started, which replaces any older one.
+#[derive(Default)]
+struct StatusRelay {
+    in_flight: Vec<u8>,
+    written: usize,
+    queued: Option<String>,
+}
+
+impl StatusRelay {
+    fn has_unsent(&self) -> bool {
+        !self.unsent_frame().is_empty() || self.queued.is_some()
+    }
+
+    fn unsent_frame(&self) -> &[u8] {
+        &self.in_flight[self.written..]
+    }
+
+    fn queue(&mut self, message: String) {
+        self.queued = Some(message);
+    }
+
+    fn flush<W: Write>(&mut self, guest: &mut W) -> io::Result<Flushed> {
+        loop {
+            match self.send_in_flight(guest)? {
+                Flushed::All => {}
+                stopped => return Ok(stopped),
+            }
+            let Some(message) = self.queued.take() else {
+                return Ok(Flushed::All);
+            };
+            self.in_flight.clear();
+            self.written = 0;
+            frame::write_frame(&mut self.in_flight, &HostFrame::Status(message))?;
+        }
+    }
+
+    fn send_in_flight<W: Write>(&mut self, guest: &mut W) -> io::Result<Flushed> {
+        while !self.unsent_frame().is_empty() {
+            match guest.write(self.unsent_frame()) {
+                Ok(0) => return Ok(Flushed::GuestLeft),
+                Ok(written) => self.written += written,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(Flushed::Blocked)
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if guest_gone(&error) => return Ok(Flushed::GuestLeft),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Flushed::All)
+    }
+}
+
+fn guest_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
 }
 
 struct Session {

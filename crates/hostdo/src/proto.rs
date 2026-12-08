@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -29,6 +29,7 @@ pub enum GuestFrame {
 pub enum HostFrame {
     Denied { reason: Option<String> },
     Failed(String),
+    Status(String),
     Started,
     Stdout(ByteBuf),
     Stderr(ByteBuf),

@@ -1114,6 +1114,153 @@ fn an_approval_over_the_approval_socket_runs_the_command_without_an_inbox_reques
 }
 
 #[test]
+fn status_lines_from_the_approval_server_reach_the_guest_before_the_start() {
+    let dir = vm_dir();
+    let (listener, server) = approval_server(&dir);
+    let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+    let approver = thread::spawn(move || {
+        let (stream, _) = next_request(&listener);
+        reply(
+            stream,
+            b"{\"status\": \"queued\"}\n\
+              {\"status\": \"delivered\", \"message\": \"Shown to the user\"}\n\
+              {\"approved\": true}\n",
+        );
+    });
+    let served = broker_asking(&dir, host, &server);
+
+    frame::write_frame(&mut guest, &request(&[b"sh", b"-c", b"exit 4"])).expect("send the request");
+    let (frames, _, code) = drain(&mut guest);
+
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [HostFrame::Status(queued), HostFrame::Status(delivered), HostFrame::Started, ..]
+                if queued == "queued" && delivered == "Shown to the user"
+        ),
+        "{frames:?}"
+    );
+    assert_eq!(code, 4);
+    approver.join().expect("the approver finished");
+    served.join().expect("the broker finished");
+}
+
+// Status lines carrying many times what the guest and approval sockets buffer together, so a broker
+// that waits for the guest to read them stops reading the approval socket long before the end.
+fn status_burst() -> Vec<u8> {
+    use nix::sys::socket::{getsockopt, sockopt};
+    let (probe, _peer) = UnixStream::pair().expect("a socket pair");
+    let buffered = getsockopt(&probe, sockopt::SndBuf).expect("the send buffer size")
+        + getsockopt(&probe, sockopt::RcvBuf).expect("the receive buffer size");
+    let padding = "x".repeat(1024);
+    let mut burst = Vec::new();
+    for index in 0.. {
+        if burst.len() > 8 * buffered {
+            break;
+        }
+        burst.extend_from_slice(
+            format!("{{\"status\": \"queued\", \"message\": \"update {index} {padding}\"}}\n")
+                .as_bytes(),
+        );
+    }
+    burst
+}
+
+fn update_number(message: &str) -> usize {
+    message
+        .strip_prefix("update ")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("{message:?} is not a status from the burst"))
+}
+
+fn burst_to_a_stalled_guest(
+    listener: std::os::unix::net::UnixListener,
+    burst_sent: std::sync::mpsc::Sender<()>,
+    after_burst: impl FnOnce(UnixStream) -> std::io::Result<usize> + Send + 'static,
+) -> thread::JoinHandle<std::io::Result<usize>> {
+    thread::spawn(move || {
+        use std::io::Write;
+        let (mut stream, _) = next_request(&listener);
+        stream.write_all(&status_burst()).expect("send the burst");
+        burst_sent.send(()).expect("report the burst");
+        after_burst(stream)
+    })
+}
+
+const BURST_DEADLINE: Duration = Duration::from_secs(60);
+
+#[test]
+fn a_guest_that_stops_reading_during_a_status_burst_gets_its_verdict_when_it_resumes() {
+    let dir = vm_dir();
+    let (listener, server) = approval_server(&dir);
+    let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+    let (burst_sent, burst_arrived) = std::sync::mpsc::channel();
+    let approver = burst_to_a_stalled_guest(listener, burst_sent, |stream| {
+        reply(stream, b"{\"approved\": true}\n");
+        Ok(0)
+    });
+    let served = broker_asking(&dir, host, &server);
+
+    frame::write_frame(&mut guest, &request(&[b"sh", b"-c", b"exit 6"])).expect("send the request");
+    burst_arrived
+        .recv_timeout(BURST_DEADLINE)
+        .expect("the broker kept reading the approval socket while the guest did not read");
+    let (frames, _, code) = drain(&mut guest);
+
+    let started = frames
+        .iter()
+        .position(|frame| matches!(frame, HostFrame::Started))
+        .unwrap_or_else(|| panic!("the command never started: {frames:?}"));
+    let updates: Vec<usize> = frames[..started]
+        .iter()
+        .map(|frame| match frame {
+            HostFrame::Status(message) => update_number(message),
+            other => panic!("expected a status before the start, got {other:?}"),
+        })
+        .collect();
+    assert!(!updates.is_empty(), "no status reached the guest");
+    assert!(
+        updates.windows(2).all(|pair| pair[0] < pair[1]),
+        "statuses arrived out of order: {updates:?}"
+    );
+    assert_eq!(code, 6);
+    approver
+        .join()
+        .expect("the approver finished")
+        .expect("the approver replied");
+    served.join().expect("the broker finished");
+}
+
+#[test]
+fn a_guest_that_closes_during_a_status_burst_cancels_its_request() {
+    let dir = vm_dir();
+    let (listener, server) = approval_server(&dir);
+    let (mut guest, host) = UnixStream::pair().expect("a socket pair");
+    let (burst_sent, burst_arrived) = std::sync::mpsc::channel();
+    let approver = burst_to_a_stalled_guest(listener, burst_sent, |mut stream| {
+        let mut byte = [0u8; 1];
+        stream.read(&mut byte)
+    });
+    let served = broker_asking(&dir, host, &server);
+
+    frame::write_frame(&mut guest, &request(&[b"true"])).expect("send the request");
+    burst_arrived
+        .recv_timeout(BURST_DEADLINE)
+        .expect("the broker kept reading the approval socket while the guest did not read");
+    drop(guest);
+
+    // Closing with status lines still unread resets the connection instead of ending it.
+    let closed = approver.join().expect("the approver finished");
+    assert!(
+        matches!(&closed, Ok(0))
+            || matches!(&closed, Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset),
+        "the broker kept the request open: {closed:?}"
+    );
+    served.join().expect("the broker finished");
+}
+
+#[test]
 fn a_denial_over_the_approval_socket_reaches_the_guest() {
     let dir = vm_dir();
     let (listener, server) = approval_server(&dir);
@@ -1239,6 +1386,15 @@ fn askpass_prompts_go_over_the_approval_socket() {
             text: "Password:",
             needs_answer: true,
             reply: b"{\"answer\": \"yes\"}\n",
+            output: b"yes\n",
+            code: 0,
+        },
+        SocketPrompt {
+            script: b"\"$SSH_ASKPASS\" 'Password:'",
+            text: "Password:",
+            needs_answer: true,
+            reply:
+                b"{\"status\": \"queued\"}\n{\"status\": \"delivered\"}\n{\"answer\": \"yes\"}\n",
             output: b"yes\n",
             code: 0,
         },

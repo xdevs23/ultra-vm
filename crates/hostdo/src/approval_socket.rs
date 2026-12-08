@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 pub const APPROVAL_SOCKET_VAR: &str = "ULTRA_VM_APPROVAL_SOCKET";
 
-// A reply is one short decision line; the cap stops a server that never ends its line from
-// growing the buffer without bound.
+// Every line from the server, a status update or the reply, is short; the cap stops a server that
+// never ends a line from growing the buffer without bound.
 const REPLY_LINE_LIMIT: usize = 64 * 1024;
 
 #[must_use]
@@ -36,7 +36,10 @@ pub(crate) enum ExchangeError {
     Receive(io::Error),
     ClosedBeforeReply,
     ReplyTooLong,
-    MalformedReply(serde_json::Error),
+    MalformedReply {
+        as_reply: serde_json::Error,
+        as_status: serde_json::Error,
+    },
 }
 
 impl fmt::Display for ExchangeError {
@@ -69,11 +72,16 @@ impl fmt::Display for ExchangeError {
             ),
             Self::ReplyTooLong => write!(
                 formatter,
-                "approval server reply exceeded {REPLY_LINE_LIMIT} bytes"
+                "approval server sent a line longer than {REPLY_LINE_LIMIT} bytes"
             ),
-            Self::MalformedReply(error) => {
-                write!(formatter, "approval server sent an invalid reply: {error}")
-            }
+            Self::MalformedReply {
+                as_reply,
+                as_status,
+            } => write!(
+                formatter,
+                "approval server sent a line that is neither a reply ({as_reply}) \
+                 nor a status update ({as_status})"
+            ),
         }
     }
 }
@@ -81,11 +89,32 @@ impl fmt::Display for ExchangeError {
 impl Error for ExchangeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Encode(error) | Self::MalformedReply(error) => Some(error),
+            Self::Encode(error)
+            | Self::MalformedReply {
+                as_reply: error, ..
+            } => Some(error),
             Self::Connect(error) | Self::Send(error) | Self::Receive(error) => Some(error),
             Self::Wait(error) => Some(error),
             Self::ClosedBeforeReply | Self::ReplyTooLong => None,
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StatusUpdate {
+    status: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl StatusUpdate {
+    pub(crate) fn display_text(&self) -> &str {
+        self.message
+            .as_deref()
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .unwrap_or(&self.status)
     }
 }
 
@@ -191,6 +220,7 @@ pub(crate) struct Watch<'fd, C> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Awaited<R, C> {
+    Status(StatusUpdate),
     Replied(R),
     Interrupted(C),
 }
@@ -199,6 +229,35 @@ pub(crate) enum Awaited<R, C> {
 // reports only flags that happened.
 fn woke(fd: &PollFd<'_>) -> bool {
     fd.any().unwrap_or(true)
+}
+
+fn polled<'watches, 'fd, C>(
+    watches: &'watches [Watch<'fd, C>],
+) -> impl Iterator<Item = PollFd<'fd>> + 'watches {
+    watches
+        .iter()
+        .map(|watch| PollFd::new(watch.fd, watch.events))
+}
+
+fn first_woken<C: Copy>(watches: &[Watch<'_, C>], fds: &[PollFd<'_>]) -> Option<C> {
+    watches
+        .iter()
+        .zip(fds)
+        .find(|(_, fd)| woke(fd))
+        .map(|(watch, _)| watch.cause)
+}
+
+// A line already read from the server must not outrank a watch that woke meanwhile, just as a
+// line still in the kernel buffer does not.
+fn woken_without_waiting<C: Copy>(watches: &[Watch<'_, C>]) -> Result<Option<C>, ExchangeError> {
+    let mut fds: Vec<PollFd> = polled(watches).collect();
+    loop {
+        match poll(&mut fds, PollTimeout::ZERO) {
+            Err(Errno::EINTR) => {}
+            Err(error) => return Err(ExchangeError::Wait(error)),
+            Ok(_) => return Ok(first_woken(watches, &fds)),
+        }
+    }
 }
 
 pub(crate) struct Exchange {
@@ -228,6 +287,12 @@ impl Exchange {
         &mut self,
         watches: &[Watch<'_, C>],
     ) -> Result<Awaited<R, C>, ExchangeError> {
+        if let Some(end) = self.buffered_line_end() {
+            if let Some(cause) = woken_without_waiting(watches)? {
+                return Ok(Awaited::Interrupted(cause));
+            }
+            return self.take_line(end);
+        }
         loop {
             let unsent = self.sent < self.request.len();
             let wanted = if unsent {
@@ -238,23 +303,14 @@ impl Exchange {
             let (stream_events, interrupted) = {
                 let mut fds: Vec<PollFd> =
                     std::iter::once(PollFd::new(self.stream.as_fd(), wanted))
-                        .chain(
-                            watches
-                                .iter()
-                                .map(|watch| PollFd::new(watch.fd, watch.events)),
-                        )
+                        .chain(polled(watches))
                         .collect();
                 match poll(&mut fds, PollTimeout::NONE) {
                     Err(Errno::EINTR) => continue,
                     Err(error) => return Err(ExchangeError::Wait(error)),
                     Ok(_) => {}
                 }
-                let interrupted = watches
-                    .iter()
-                    .zip(&fds[1..])
-                    .find(|(_, fd)| woke(fd))
-                    .map(|(watch, _)| watch.cause);
-                (fds[0].revents(), interrupted)
+                (fds[0].revents(), first_woken(watches, &fds[1..]))
             };
             if let Some(cause) = interrupted {
                 return Ok(Awaited::Interrupted(cause));
@@ -262,10 +318,8 @@ impl Exchange {
             let readable =
                 PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL;
             if stream_events.is_none_or(|events| events.intersects(readable)) {
-                if let Some(line) = self.receive_available()? {
-                    return serde_json::from_slice(line)
-                        .map(Awaited::Replied)
-                        .map_err(ExchangeError::MalformedReply);
+                if let Some(end) = self.receive_available()? {
+                    return self.take_line(end);
                 }
             } else if stream_events.is_some_and(|events| events.contains(PollFlags::POLLOUT)) {
                 self.send_available()?;
@@ -291,7 +345,30 @@ impl Exchange {
         }
     }
 
-    fn receive_available(&mut self) -> Result<Option<&[u8]>, ExchangeError> {
+    fn buffered_line_end(&self) -> Option<usize> {
+        self.received.iter().position(|byte| *byte == b'\n')
+    }
+
+    fn take_line<R: DeserializeOwned, C>(
+        &mut self,
+        end: usize,
+    ) -> Result<Awaited<R, C>, ExchangeError> {
+        let line = &self.received[..end];
+        let awaited = serde_json::from_slice(line)
+            .map(Awaited::Replied)
+            .or_else(|as_reply| {
+                serde_json::from_slice(line)
+                    .map(Awaited::Status)
+                    .map_err(|as_status| ExchangeError::MalformedReply {
+                        as_reply,
+                        as_status,
+                    })
+            });
+        self.received.drain(..=end);
+        awaited
+    }
+
+    fn receive_available(&mut self) -> Result<Option<usize>, ExchangeError> {
         let searched = self.received.len();
         let room = (REPLY_LINE_LIMIT + 1).saturating_sub(searched);
         let read = (&self.stream)
@@ -303,7 +380,7 @@ impl Exchange {
             .iter()
             .position(|byte| *byte == b'\n')
         {
-            return Ok(Some(&self.received[..searched + end]));
+            return Ok(Some(searched + end));
         }
         if self.received.len() > REPLY_LINE_LIMIT {
             return Err(ExchangeError::ReplyTooLong);
@@ -394,18 +471,70 @@ mod tests {
         })
     }
 
-    fn ask<R: DeserializeOwned>(reply: &'static [u8]) -> Result<R, ExchangeError> {
+    #[derive(Clone, Copy, Debug)]
+    enum Delivery {
+        OneLinePerAwait,
+        AllInOneWrite,
+    }
+
+    struct Conversation<R> {
+        statuses: Vec<StatusUpdate>,
+        ended: Result<R, ExchangeError>,
+    }
+
+    fn converse<R: DeserializeOwned>(lines: Vec<Vec<u8>>, delivery: Delivery) -> Conversation<R> {
         let dir = SocketDir::new();
-        let server = answer_once(dir.listen(), reply);
-        let mut exchange = Exchange::start(&dir.socket(), &pending("Push the fix".into()))?;
-        let awaited = exchange.await_reply::<R, ()>(&[]);
+        let listener = dir.listen();
+        let (awaiting, next_await) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the client");
+            let request = read_request(&stream);
+            match delivery {
+                Delivery::AllInOneWrite => {
+                    stream.write_all(&lines.concat()).expect("send the lines")
+                }
+                Delivery::OneLinePerAwait => {
+                    for line in &lines {
+                        next_await.recv().expect("the client awaits the next line");
+                        stream.write_all(line).expect("send the line");
+                    }
+                }
+            }
+            request
+        });
+        let mut statuses = Vec::new();
+        let ended = Exchange::start(&dir.socket(), &pending("Push the fix".into())).and_then(
+            |mut exchange| loop {
+                if matches!(delivery, Delivery::OneLinePerAwait) {
+                    awaiting.send(()).expect("the server takes the next await");
+                }
+                match exchange.await_reply::<R, ()>(&[])? {
+                    Awaited::Status(status) => statuses.push(status),
+                    Awaited::Replied(reply) => break Ok(reply),
+                    Awaited::Interrupted(()) => {
+                        panic!("nothing was watched, yet the wait was interrupted")
+                    }
+                }
+            },
+        );
+        drop(awaiting);
         let request = server.join().expect("the approval server finished");
         assert_eq!(request.id, "request-1");
         assert_eq!(request.description, "Push the fix");
-        match awaited? {
-            Awaited::Replied(reply) => Ok(reply),
-            Awaited::Interrupted(()) => panic!("nothing was watched, yet the wait was interrupted"),
-        }
+        Conversation { statuses, ended }
+    }
+
+    fn ask<R: DeserializeOwned>(reply: &[u8]) -> Result<R, ExchangeError> {
+        let conversation = converse(vec![reply.to_vec()], Delivery::AllInOneWrite);
+        assert_eq!(conversation.statuses, []);
+        conversation.ended
+    }
+
+    const QUEUED: &[u8] = b"{\"status\": \"queued\", \"message\": \" Waiting for the user \"}\n";
+    const DELIVERED: &[u8] = b"{\"status\": \"delivered\"}\n";
+
+    fn shown(statuses: &[StatusUpdate]) -> Vec<&str> {
+        statuses.iter().map(StatusUpdate::display_text).collect()
     }
 
     fn decide(reply: &'static [u8]) -> Decision {
@@ -489,7 +618,7 @@ mod tests {
     fn an_approval_without_an_answer_replies_to_no_prompt() {
         assert!(matches!(
             ask::<PromptReply>(b"{\"approved\": true}\n"),
-            Err(ExchangeError::MalformedReply(_))
+            Err(ExchangeError::MalformedReply { .. })
         ));
     }
 
@@ -497,11 +626,11 @@ mod tests {
     fn a_reply_mixing_two_forms_is_malformed() {
         assert!(matches!(
             ask::<PromptReply>(b"{\"approved\": false, \"answer\": \"hunter2\"}\n"),
-            Err(ExchangeError::MalformedReply(_))
+            Err(ExchangeError::MalformedReply { .. })
         ));
         assert!(matches!(
             ask::<CommandVerdict>(b"{\"approved\": true, \"answer\": \"yes\"}\n"),
-            Err(ExchangeError::MalformedReply(_))
+            Err(ExchangeError::MalformedReply { .. })
         ));
     }
 
@@ -509,7 +638,7 @@ mod tests {
     fn a_reply_that_is_not_json_is_malformed() {
         assert!(matches!(
             ask::<CommandVerdict>(b"approved\n"),
-            Err(ExchangeError::MalformedReply(_))
+            Err(ExchangeError::MalformedReply { .. })
         ));
     }
 
@@ -517,7 +646,7 @@ mod tests {
     fn a_reply_answering_a_command_with_a_prompt_reply_is_malformed() {
         assert!(matches!(
             ask::<CommandVerdict>(b"{\"answer\": \"yes\"}\n"),
-            Err(ExchangeError::MalformedReply(_))
+            Err(ExchangeError::MalformedReply { .. })
         ));
     }
 
@@ -534,14 +663,107 @@ mod tests {
     }
 
     #[test]
+    fn status_lines_before_a_verdict_are_reported_in_order() {
+        for delivery in [Delivery::OneLinePerAwait, Delivery::AllInOneWrite] {
+            let conversation = converse::<CommandVerdict>(
+                vec![
+                    QUEUED.to_vec(),
+                    DELIVERED.to_vec(),
+                    b"{\"approved\": false, \"reason\": \"not now\"}\n".to_vec(),
+                ],
+                delivery,
+            );
+            assert_eq!(
+                shown(&conversation.statuses),
+                ["Waiting for the user", "delivered"],
+                "{delivery:?}"
+            );
+            assert_eq!(
+                conversation.ended.map(Decision::from).expect("a verdict"),
+                Decision::Denied {
+                    reason: Some("not now".into())
+                },
+                "{delivery:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_lines_before_a_prompt_reply_are_reported_in_order() {
+        for delivery in [Delivery::OneLinePerAwait, Delivery::AllInOneWrite] {
+            let conversation = converse::<PromptReply>(
+                vec![
+                    QUEUED.to_vec(),
+                    DELIVERED.to_vec(),
+                    b"{\"answer\": \"hunter2\"}\n".to_vec(),
+                ],
+                delivery,
+            );
+            assert_eq!(
+                shown(&conversation.statuses),
+                ["Waiting for the user", "delivered"],
+                "{delivery:?}"
+            );
+            assert_eq!(
+                conversation.ended.expect("a prompt reply"),
+                PromptReply::Answered(Answer("hunter2".into())),
+                "{delivery:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_status_without_a_message_is_shown_by_its_status() {
+        for line in [
+            r#"{"status": "queued"}"#,
+            r#"{"status": "queued", "message": null}"#,
+            r#"{"status": "queued", "message": " \t "}"#,
+        ] {
+            let status: StatusUpdate = serde_json::from_str(line).expect("a status update");
+            assert_eq!(status.display_text(), "queued", "{line}");
+        }
+    }
+
+    #[test]
+    fn a_status_line_with_an_unknown_field_is_malformed() {
+        let conversation = converse::<CommandVerdict>(
+            vec![b"{\"status\": \"queued\", \"position\": 3}\n".to_vec()],
+            Delivery::AllInOneWrite,
+        );
+        assert_eq!(conversation.statuses, []);
+        assert!(matches!(
+            conversation.ended,
+            Err(ExchangeError::MalformedReply { .. })
+        ));
+    }
+
+    #[test]
+    fn a_closed_connection_after_status_lines_is_no_reply() {
+        let conversation =
+            converse::<CommandVerdict>(vec![QUEUED.to_vec()], Delivery::AllInOneWrite);
+        assert_eq!(shown(&conversation.statuses), ["Waiting for the user"]);
+        assert!(matches!(
+            conversation.ended,
+            Err(ExchangeError::ClosedBeforeReply)
+        ));
+    }
+
+    #[test]
     fn a_reply_line_over_the_limit_is_refused() {
+        for status_lines in [&[][..], &[QUEUED]] {
+            let mut lines: Vec<u8> = status_lines.concat();
+            lines.resize(lines.len() + REPLY_LINE_LIMIT + 1, b' ');
+            refuse_overlong_line(lines, status_lines.len());
+        }
+    }
+
+    fn refuse_overlong_line(lines: Vec<u8>, status_lines: usize) {
         let dir = SocketDir::new();
         let listener = dir.listen();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept the client");
             read_request(&stream);
-            let endless = vec![b' '; REPLY_LINE_LIMIT + 1];
-            match stream.write_all(&endless) {
+            match stream.write_all(&lines) {
                 Ok(()) => {}
                 Err(error) => assert!(
                     matches!(
@@ -554,6 +776,12 @@ mod tests {
         });
         let mut exchange =
             Exchange::start(&dir.socket(), &pending("Push".into())).expect("connect");
+        for _ in 0..status_lines {
+            assert!(matches!(
+                exchange.await_reply::<CommandVerdict, ()>(&[]),
+                Ok(Awaited::Status(_))
+            ));
+        }
         assert!(matches!(
             exchange.await_reply::<CommandVerdict, ()>(&[]),
             Err(ExchangeError::ReplyTooLong)
@@ -563,28 +791,26 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_line_at_the_limit_is_read() {
-        let dir = SocketDir::new();
-        let listener = dir.listen();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept the client");
-            read_request(&stream);
-            let verdict = b"{\"approved\": true}";
-            let mut reply = verdict.to_vec();
-            reply.resize(REPLY_LINE_LIMIT, b' ');
-            reply.push(b'\n');
-            stream.write_all(&reply).expect("send the reply");
-        });
-        let mut exchange =
-            Exchange::start(&dir.socket(), &pending("Push".into())).expect("connect");
-        let awaited = exchange
-            .await_reply::<CommandVerdict, ()>(&[])
-            .expect("a reply");
-        assert!(matches!(
-            awaited,
-            Awaited::Replied(CommandVerdict { approved: true, .. })
-        ));
-        server.join().expect("the approval server finished");
+    fn each_line_at_the_limit_is_read_even_when_lines_share_a_write() {
+        let mut at_limit = b"{\"approved\": true}".to_vec();
+        at_limit.resize(REPLY_LINE_LIMIT, b' ');
+        at_limit.push(b'\n');
+        let mut status_at_limit = QUEUED.to_vec();
+        status_at_limit.truncate(status_at_limit.len() - 1);
+        status_at_limit.resize(REPLY_LINE_LIMIT, b' ');
+        status_at_limit.push(b'\n');
+        for status_lines in [vec![], vec![QUEUED.to_vec()], vec![status_at_limit]] {
+            let expected = status_lines.len();
+            let conversation = converse::<CommandVerdict>(
+                status_lines.into_iter().chain([at_limit.clone()]).collect(),
+                Delivery::AllInOneWrite,
+            );
+            assert_eq!(conversation.statuses.len(), expected);
+            assert!(matches!(
+                conversation.ended,
+                Ok(CommandVerdict { approved: true, .. })
+            ));
+        }
     }
 
     #[test]
@@ -661,5 +887,36 @@ mod tests {
             0,
             "the server read more than the request"
         );
+    }
+
+    #[test]
+    fn a_leaving_peer_outranks_a_reply_already_read() {
+        let dir = SocketDir::new();
+        let server = answer_once(
+            dir.listen(),
+            b"{\"status\": \"queued\"}\n{\"approved\": true}\n",
+        );
+        let (watched, peer) = UnixStream::pair().expect("a socket pair");
+        let mut exchange =
+            Exchange::start(&dir.socket(), &pending("Push".into())).expect("connect");
+        let peer_left = [Watch {
+            fd: watched.as_fd(),
+            events: PollFlags::from_bits_retain(nix::libc::POLLRDHUP),
+            cause: PeerLeft,
+        }];
+        assert!(matches!(
+            exchange.await_reply::<CommandVerdict, _>(&peer_left),
+            Ok(Awaited::Status(_))
+        ));
+        assert!(
+            exchange.buffered_line_end().is_some(),
+            "the reply was not read together with the status line"
+        );
+        drop(peer);
+        assert!(matches!(
+            exchange.await_reply::<CommandVerdict, _>(&peer_left),
+            Ok(Awaited::Interrupted(PeerLeft))
+        ));
+        server.join().expect("the approval server finished");
     }
 }

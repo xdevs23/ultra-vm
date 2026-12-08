@@ -226,6 +226,11 @@ fn run<S: Read + Write + AsFd>(
                                 eprintln!("hostdo: {reason}");
                                 return Ok(1);
                             }
+                            HostFrame::Status(message) => {
+                                if !started {
+                                    eprintln!("hostdo: {}", hostdo::approval::plain(&message));
+                                }
+                            }
                             HostFrame::Stdout(data) => write_out(libc::STDOUT_FILENO, &data)?,
                             HostFrame::Stderr(data) => write_out(libc::STDERR_FILENO, &data)?,
                             HostFrame::InputCredit(bytes) => {
@@ -343,6 +348,34 @@ mod tests {
         frame::write_frame(&mut broker, &HostFrame::Exit(3)).expect("end the command");
         let status = client.join().expect("the client finished");
         assert_eq!(status.expect("the client ended without an error"), 3);
+    }
+
+    #[test]
+    fn status_updates_before_the_start_leave_the_command_running() {
+        let (mut broker, mut guest) = UnixStream::pair().expect("a socket pair");
+        let (input, typed) = pipe().expect("a pipe for input");
+        let (signals, caught) = pipe().expect("a pipe for signals");
+        let typed_input = b"typed";
+        nix::unistd::write(&typed, typed_input).expect("input for the command");
+        let client =
+            thread::spawn(move || run(&mut guest, &input, &signals, false, Instant::now()));
+
+        for status in ["queued", "Waiting for the user"] {
+            frame::write_frame(&mut broker, &HostFrame::Status(status.into()))
+                .expect("report the approval status");
+        }
+        frame::write_frame(&mut broker, &HostFrame::Started).expect("start the command");
+        frame::write_frame(&mut broker, &HostFrame::InputCredit(typed_input.len()))
+            .expect("grant credit");
+        match frame::read_frame(&mut broker).expect("the credited input") {
+            GuestFrame::Stdin(sent) => assert_eq!(sent.as_slice(), typed_input),
+            other => panic!("expected input, got {other:?}"),
+        }
+
+        frame::write_frame(&mut broker, &HostFrame::Exit(5)).expect("end the command");
+        let status = client.join().expect("the client finished");
+        assert_eq!(status.expect("the client ended without an error"), 5);
+        drop(caught);
     }
 
     fn parse(line: &[&str]) -> Result<Arguments, clap::Error> {
