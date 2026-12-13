@@ -110,6 +110,12 @@
               policy
             else
               throw "isolated-vm: defaultDisplayPolicy must be one of ${lib.concatStringsSep ", " validDisplayPolicies}, got ${builtins.toJSON policy}";
+          assertBool =
+            name: value:
+            if builtins.isBool value then
+              value
+            else
+              throw "isolated-vm: ${name} must be a boolean, got ${builtins.toJSON value}";
 
           gpuRelay = substituted {
             name = "isolated-vm-gpu-relay";
@@ -198,6 +204,7 @@
               inherit regInfo;
               storePaths = "${regInfo}/store-paths";
               inherit (nixos.config.isolatedVm) hostStore reservedPaths;
+              gitEnabled = nixos.config.isolatedVm.git.enable;
             };
 
           toolset =
@@ -205,9 +212,11 @@
               configName,
               legacyConfigNames ? [ ],
               defaultDisplayPolicy ? "off",
+              enableGit ? true,
             }:
             let
               toolsetDefaultDisplayPolicy = assertDisplayPolicy defaultDisplayPolicy;
+              toolsetEnableGit = assertBool "enableGit" enableGit;
               configTool = pkgs.writeShellScriptBin "isolated-vm-config" ''
                 exec ${pkgs.python3}/bin/python3 ${./host/agent-config.py} \
                   ${
@@ -257,7 +266,11 @@
                   guest,
                   launchExtension,
                   defaultDisplayPolicy ? toolsetDefaultDisplayPolicy,
+                  enableGit ? guest.gitEnabled,
                 }:
+                let
+                  checkedEnableGit = assertBool "enableGit" enableGit;
+                in
                 substituted {
                   inherit name;
                   script = ./host/launcher.sh;
@@ -282,6 +295,7 @@
                     "@name@" = name;
                     "@launchExtension@" = launchExtension;
                     "@defaultDisplayPolicy@" = assertDisplayPolicy defaultDisplayPolicy;
+                    "@enableGit@" = if checkedEnableGit then "1" else "0";
                     "@runner@" = "${guest.runner}";
                     "@regInfo@" = "${guest.regInfo}";
                     "@storePaths@" = guest.storePaths;
@@ -311,10 +325,18 @@
                   specialArgs ? { },
                   launchExtension ? null,
                   defaultDisplayPolicy ? toolsetDefaultDisplayPolicy,
+                  enableGit ? toolsetEnableGit,
                 }:
                 let
                   checkedDisplayPolicy = assertDisplayPolicy defaultDisplayPolicy;
-                  built = guest { inherit guestModules specialArgs; };
+                  checkedEnableGit = assertBool "enableGit" enableGit;
+                  built = guest {
+                    guestModules = [
+                      { isolatedVm.git.enable = lib.mkDefault checkedEnableGit; }
+                    ]
+                    ++ guestModules;
+                    inherit specialArgs;
+                  };
                 in
                 {
                   guest = built.runner;
@@ -325,6 +347,7 @@
                     role = "project";
                     launchExtension = lib.optionalString (launchExtension != null) (lib.getExe launchExtension);
                     defaultDisplayPolicy = checkedDisplayPolicy;
+                    enableGit = built.gitEnabled;
                   };
                 };
 

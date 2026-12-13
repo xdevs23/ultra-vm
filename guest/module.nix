@@ -132,22 +132,24 @@ let
       chmod 600 /root/.ssh/authorized_keys
     fi
 
-    if [ -s ${runtimeDir}/gpg-key.asc ] && [ -n "''${ISOLATED_VM_GPG_SIGNINGKEY:-}" ]; then
-      export GNUPGHOME=${signingKeyHome}
-      mkdir -p "$GNUPGHOME"
-      chmod 700 "$GNUPGHOME"
-      if ${pkgs.gnupg}/bin/gpg --batch --quiet --import ${runtimeDir}/gpg-key.asc 2>/dev/null; then
-        printf '%s:6:\n' "$ISOLATED_VM_GPG_SIGNINGKEY" \
-          | ${pkgs.gnupg}/bin/gpg --batch --import-ownertrust 2>/dev/null || true
-        ${pkgs.git}/bin/git config --global commit.gpgsign true
-        ${pkgs.git}/bin/git config --global tag.gpgsign true
-        ${pkgs.git}/bin/git config --global user.signingkey "$ISOLATED_VM_GPG_SIGNINGKEY"
-        ${pkgs.git}/bin/git config --global gpg.program ${pkgs.gnupg}/bin/gpg
-      else
-        echo "isolated-vm: WARNING: GPG signing key import failed; continuing without signing." >&2
-        rm -rf "$GNUPGHOME"
+    ${lib.optionalString cfg.git.enable ''
+      if [ -s ${runtimeDir}/gpg-key.asc ] && [ -n "''${ISOLATED_VM_GPG_SIGNINGKEY:-}" ]; then
+        export GNUPGHOME=${signingKeyHome}
+        mkdir -p "$GNUPGHOME"
+        chmod 700 "$GNUPGHOME"
+        if ${pkgs.gnupg}/bin/gpg --batch --quiet --import ${runtimeDir}/gpg-key.asc 2>/dev/null; then
+          printf '%s:6:\n' "$ISOLATED_VM_GPG_SIGNINGKEY" \
+            | ${pkgs.gnupg}/bin/gpg --batch --import-ownertrust 2>/dev/null || true
+          ${pkgs.git}/bin/git config --global commit.gpgsign true
+          ${pkgs.git}/bin/git config --global tag.gpgsign true
+          ${pkgs.git}/bin/git config --global user.signingkey "$ISOLATED_VM_GPG_SIGNINGKEY"
+          ${pkgs.git}/bin/git config --global gpg.program ${pkgs.gnupg}/bin/gpg
+        else
+          echo "isolated-vm: WARNING: GPG signing key import failed; continuing without signing." >&2
+          rm -rf "$GNUPGHOME"
+        fi
       fi
-    fi
+    ''}
 
     if [ -r ${runtimeDir}/port-maps ]; then
       _n=0
@@ -579,6 +581,12 @@ in
         description = "Enable on-demand rootless Xwayland forwarding for X11 applications.";
       };
     };
+
+    git.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Install git and GnuPG and configure host git/GPG signing inside the guest.";
+    };
   };
 
   config = {
@@ -964,8 +972,6 @@ in
       stack.auxiliary
       pkgs.dtach
       pkgs.ncurses
-      pkgs.git
-      pkgs.gnupg
       pkgs.openssh
       pkgs.coreutils
       pkgs.findutils
@@ -978,11 +984,15 @@ in
       pkgs.gnutar
       pkgs.gzip
       pkgs.less
+    ]
+    ++ lib.optionals cfg.git.enable [
+      pkgs.git
+      pkgs.gnupg
     ];
 
     programs.nix-ld.enable = true;
 
-    programs.git = {
+    programs.git = lib.mkIf cfg.git.enable {
       enable = true;
       config.credential = lib.genAttrs [ "https://github.com" "https://gist.github.com" ] (_: {
         helper = "!${lib.getExe pkgs.gh} auth git-credential";

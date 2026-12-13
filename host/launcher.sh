@@ -3,6 +3,7 @@ set -euo pipefail
 ROLE="@role@"
 PROG="@name@"
 LAUNCH_EXTENSION="@launchExtension@"
+ENABLE_GIT="@enableGit@"
 AUX_NAME=""
 AUX_PORT=""
 AUX_FILE_PORT=""
@@ -176,14 +177,16 @@ if [ "$ROLE" = project ]; then
       config-path) CONFIG_PATHS+=("$_value") ;;
     esac
   done < <(@configTool@ --label "$PROG" || true)
-  if [ -n "$git_name" ] && [ -n "$git_email" ]; then
-    echo "[$PROG] guest git identity: $git_name <$git_email> (source: $_id_src)" >&2
-    emit_env GIT_AUTHOR_NAME "$git_name"
-    emit_env GIT_AUTHOR_EMAIL "$git_email"
-    emit_env GIT_COMMITTER_NAME "$git_name"
-    emit_env GIT_COMMITTER_EMAIL "$git_email"
-  else
-    echo "[$PROG] guest git identity: none (no agent config, no host git config)" >&2
+  if [ "$ENABLE_GIT" = 1 ]; then
+    if [ -n "$git_name" ] && [ -n "$git_email" ]; then
+      echo "[$PROG] guest git identity: $git_name <$git_email> (source: $_id_src)" >&2
+      emit_env GIT_AUTHOR_NAME "$git_name"
+      emit_env GIT_AUTHOR_EMAIL "$git_email"
+      emit_env GIT_COMMITTER_NAME "$git_name"
+      emit_env GIT_COMMITTER_EMAIL "$git_email"
+    else
+      echo "[$PROG] guest git identity: none (no agent config, no host git config)" >&2
+    fi
   fi
   if [ "${#CONFIG_LOGINS[@]}" -gt 0 ]; then
     echo "[$PROG] stored logins, read-only: ${CONFIG_LOGINS[*]}" >&2
@@ -252,7 +255,7 @@ for _pv in "${!ISOLATED_VM_PASSTHROUGH_@}"; do
   emit_env "$_name" "${!_pv}"
 done
 
-if [ -n "$signing_key" ]; then
+if [ "$ENABLE_GIT" = 1 ] && [ -n "$signing_key" ]; then
   gpg_tmp="$DATA_DIR/gpg-key.asc"
   if ! gpg --batch --quiet --export-secret-subkeys "${signing_key}!" \
          > "$gpg_tmp" 2>/dev/null || [ ! -s "$gpg_tmp" ]; then
