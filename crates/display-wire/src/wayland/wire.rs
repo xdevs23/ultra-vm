@@ -27,6 +27,12 @@ pub const MAX_PAYLOAD_LEN: usize = (u16::MAX as usize) - HEADER_LEN;
 /// Maximum number of file descriptors accepted or sent in a single `sendmsg`/`recvmsg` call.
 pub const MAX_FDS_PER_MESSAGE: usize = 28;
 
+/// Maximum client-allocated Wayland object ID (`WL_MAP_MAX_OBJECTS` in `libwayland-server`).
+pub const WL_MAP_MAX_OBJECTS: u32 = 0x00F0_0000;
+
+/// First server-allocated Wayland object ID (`WL_SERVER_ID_START` in `libwayland-server`).
+pub const SERVER_ID_START: u32 = 0xFF00_0000;
+
 const RECV_CHUNK_LEN: usize = 16 * 1024;
 const MAX_READ_BUFFER_BEFORE_YIELD: usize = 256 * 1024;
 const COMPACT_THRESHOLD: usize = 4096;
@@ -183,6 +189,7 @@ pub struct WireReader {
     read_pos: usize,
     fds: VecDeque<OwnedFd>,
     eof: bool,
+    pending_error: Option<io::Error>,
 }
 
 impl WireReader {
@@ -194,6 +201,7 @@ impl WireReader {
             read_pos: 0,
             fds: VecDeque::new(),
             eof: false,
+            pending_error: None,
         }
     }
 
@@ -224,6 +232,9 @@ impl WireReader {
     ///
     /// Fails on socket I/O errors or if ancillary control data was truncated (`MSG_CTRUNC`).
     pub fn read_from(&mut self, fd: BorrowedFd<'_>) -> Result<ReadStatus, WireError> {
+        if let Some(err) = self.pending_error.take() {
+            return Err(WireError::Io(err));
+        }
         self.compact_if_needed();
         let mut total_read = 0usize;
         let mut scratch = [0u8; RECV_CHUNK_LEN];
@@ -276,7 +287,13 @@ impl WireReader {
                         ReadStatus::WouldBlock
                     });
                 }
-                Err(err) => return Err(WireError::Io(err.into())),
+                Err(err) => {
+                    if total_read > 0 {
+                        self.pending_error = Some(err.into());
+                        return Ok(ReadStatus::Progress(total_read));
+                    }
+                    return Err(WireError::Io(err.into()));
+                }
             }
         }
     }
@@ -844,7 +861,7 @@ fn round_up_4(len: usize) -> Result<usize, WireError> {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::unix::net::UnixStream;
 
@@ -1031,6 +1048,51 @@ mod tests {
                 expected: 1,
                 available: 0
             })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn wire_reader_preserves_buffered_bytes_before_connreset() -> Result<(), Box<dyn Error>> {
+        let (mut peer, mut client) = UnixStream::pair()?;
+        client.set_nonblocking(true)?;
+
+        let mut err_args = ArgWriter::new();
+        err_args.write_u32(7);
+        err_args.write_u32(2);
+        err_args.write_string("protocol error")?;
+        let payload = err_args.into_bytes();
+        let total = u32::try_from(8 + payload.len())?;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&1u32.to_ne_bytes());
+        frame.extend_from_slice(&(total << 16).to_ne_bytes());
+        frame.extend_from_slice(&payload);
+
+        // Unread client bytes in peer's recv buffer trigger ECONNRESET when peer closes,
+        // right after peer has queued a wl_display.error event for the client.
+        client.write_all(b"unread-client-request")?;
+        peer.write_all(&frame)?;
+        drop(peer);
+
+        let mut reader = WireReader::new();
+        assert_eq!(
+            reader.read_from(client.as_fd())?,
+            ReadStatus::Progress(frame.len())
+        );
+        let Some(msg) = reader.pop_message(0)? else {
+            return Err("expected buffered wl_display.error before ECONNRESET".into());
+        };
+        assert_eq!((msg.object_id, msg.opcode), (1, 0));
+        let mut ar = ArgReader::new(&msg.payload);
+        assert_eq!(ar.read_u32()?, 7);
+        assert_eq!(ar.read_u32()?, 2);
+        assert_eq!(ar.read_string()?, "protocol error");
+        ar.finish()?;
+
+        let next = reader.read_from(client.as_fd());
+        assert!(matches!(
+            next,
+            Err(WireError::Io(ref err)) if err.kind() == io::ErrorKind::ConnectionReset
         ));
         Ok(())
     }

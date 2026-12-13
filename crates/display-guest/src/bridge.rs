@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::CStr;
 use std::fmt;
@@ -19,10 +19,11 @@ use isolated_vm_display_wire::vsock_proto::{
     FrameReader, FrameWriter, GuestToHost, HostToGuest, VsockProtoError, PROTOCOL_VERSION,
 };
 use isolated_vm_display_wire::wayland::schema::{
-    self, inspect_message, Direction, Interface, SchemaError,
+    self, inspect_message, ArgKind, Direction, Interface, MessageSpec, SchemaError,
 };
 use isolated_vm_display_wire::wayland::wire::{
-    ArgReader, ArgWriter, WireError, WireMessage, WireReader, WireWriter,
+    ArgReader, ArgWriter, WireError, WireMessage, WireReader, WireWriter, SERVER_ID_START,
+    WL_MAP_MAX_OBJECTS,
 };
 use isolated_vm_display_wire::{FlushStatus, ReadStatus};
 use rustix::event::{poll, PollFd, PollFlags};
@@ -35,12 +36,9 @@ use rustix::io::Errno;
 use crate::ioctl::{DisplayExporter, ExportError};
 use crate::xwm::{BridgeToXwm, XwmChannel, XwmToBridge};
 
-/// Base Wayland object ID reserved for synthetic objects created on behalf of XWM.
-pub const SYNTHETIC_ID_BASE: u32 = 0xF000_0000;
-/// Synthetic `xdg_wm_base` object ID bound by the Xwayland bridge.
-pub const SYNTHETIC_XDG_WM_BASE_ID: u32 = 0xF000_0001;
-/// Synthetic `wl_subcompositor` object ID bound by the Xwayland bridge.
-pub const SYNTHETIC_SUBCOMPOSITOR_ID: u32 = 0xF000_0002;
+const SYNTHETIC_ID_BASE: u32 = 0xF000_0000;
+const SYNTHETIC_XDG_WM_BASE_ID: u32 = 0xF000_0001;
+const SYNTHETIC_SUBCOMPOSITOR_ID: u32 = 0xF000_0002;
 const SYNTHETIC_DYNAMIC_START: u32 = 0xF000_0010;
 const SYNTHETIC_ID_LIMIT: u32 = 0xFEFF_FFFF;
 
@@ -48,9 +46,11 @@ const MAX_SHM_WRITE_CHUNK: usize = 16 * 1024 * 1024;
 const WL_DISPLAY_ID: u32 = 1;
 
 // Wayland opcodes used by bridge interceptors.
+const WL_DISPLAY_EVENT_ERROR: u16 = 0;
 const WL_DISPLAY_EVENT_DELETE_ID: u16 = 1;
 const WL_REGISTRY_REQ_BIND: u16 = 0;
 const WL_REGISTRY_EVENT_GLOBAL: u16 = 0;
+const WL_CALLBACK_EVENT_DONE: u16 = 0;
 const WL_SHM_REQ_CREATE_POOL: u16 = 0;
 const WL_SHM_POOL_REQ_CREATE_BUFFER: u16 = 0;
 const WL_SHM_POOL_REQ_DESTROY: u16 = 1;
@@ -58,7 +58,14 @@ const WL_SHM_POOL_REQ_RESIZE: u16 = 2;
 const WL_BUFFER_REQ_DESTROY: u16 = 0;
 const WL_SURFACE_REQ_DESTROY: u16 = 0;
 const WL_SURFACE_REQ_ATTACH: u16 = 1;
+const WL_SURFACE_REQ_FRAME: u16 = 3;
+const WL_SURFACE_REQ_SET_OPAQUE_REGION: u16 = 4;
+const WL_SURFACE_REQ_SET_INPUT_REGION: u16 = 5;
 const WL_SURFACE_REQ_COMMIT: u16 = 6;
+const WL_SURFACE_REQ_GET_RELEASE: u16 = 11;
+const WL_REGION_REQ_DESTROY: u16 = 0;
+const WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE: u16 = 1;
+const WL_POINTER_REQ_SET_CURSOR: u16 = 0;
 const WL_KEYBOARD_EVENT_KEYMAP: u16 = 0;
 const DMABUF_PARAMS_REQ_DESTROY: u16 = 0;
 const DMABUF_PARAMS_REQ_ADD: u16 = 1;
@@ -69,6 +76,13 @@ const DMABUF_PARAMS_EVENT_FAILED: u16 = 1;
 const DMABUF_FEEDBACK_EVENT_FORMAT_TABLE: u16 = 1;
 const DMABUF_FEEDBACK_EVENT_MAIN_DEVICE: u16 = 2;
 const DMABUF_FEEDBACK_EVENT_TRANCHE_TARGET_DEVICE: u16 = 4;
+const WP_PRESENTATION_REQ_DESTROY: u16 = 0;
+const WP_PRESENTATION_REQ_FEEDBACK: u16 = 1;
+const WP_PRESENTATION_FEEDBACK_EVENT_DISCARDED: u16 = 2;
+const WP_VIEWPORTER_REQ_GET_VIEWPORT: u16 = 1;
+const WP_VIEWPORT_REQ_DESTROY: u16 = 0;
+const WP_VIEWPORT_REQ_SET_SOURCE: u16 = 1;
+const WP_VIEWPORT_REQ_SET_DESTINATION: u16 = 2;
 const SYNCOBJ_MANAGER_REQ_GET_SURFACE: u16 = 1;
 const SYNCOBJ_MANAGER_REQ_IMPORT_TIMELINE: u16 = 2;
 const SYNCOBJ_TIMELINE_REQ_DESTROY: u16 = 0;
@@ -133,6 +147,8 @@ pub enum BridgeError {
     ReservedObjectId(u32),
     /// Exhausted synthetic Wayland object ID range.
     SyntheticIdExhausted,
+    /// Exhausted dense host wire Wayland client object ID range (`< 0x00F0_0000`).
+    WireIdExhausted,
 }
 
 impl fmt::Display for BridgeError {
@@ -165,6 +181,7 @@ impl fmt::Display for BridgeError {
                 write!(f, "guest client attempted to allocate reserved object ID {id:#x}")
             }
             Self::SyntheticIdExhausted => f.write_str("exhausted synthetic XWM Wayland object IDs"),
+            Self::WireIdExhausted => f.write_str("exhausted host wire Wayland client object IDs"),
         }
     }
 }
@@ -187,7 +204,8 @@ impl Error for BridgeError {
             | Self::InvalidShmGeometry
             | Self::ShmShortRead { .. }
             | Self::ReservedObjectId(_)
-            | Self::SyntheticIdExhausted => None,
+            | Self::SyntheticIdExhausted
+            | Self::WireIdExhausted => None,
         }
     }
 }
@@ -213,7 +231,6 @@ struct ShmPoolState {
 
 #[derive(Debug)]
 struct ShmBufferState {
-    pool_id: u32,
     backing_fd: Arc<OwnedFd>,
     offset: u32,
     byte_len: usize,
@@ -226,10 +243,11 @@ struct SurfaceState {
     release: Option<(DisplayToken, u64)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct SyntheticWindow {
-    xdg_surface_id: u32,
-    xdg_toplevel_id: u32,
+    wl_surface: u32,
+    xdg_surface: u32,
+    xdg_toplevel: u32,
 }
 
 #[derive(Debug)]
@@ -240,14 +258,140 @@ struct PendingAttach {
     app_id: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ObjectEntry {
+    interface: Interface,
+    client_destroyed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DeferredCommitSync {
+    buffer: Option<(u32, Option<u32>)>,
+    acquire: Option<(DisplayToken, u64)>,
+    release: Option<(DisplayToken, u64)>,
+}
+
+#[derive(Debug)]
+enum DeferredPayload {
+    Wire(Vec<u8>),
+    SurfaceCallback { internal_cb_id: u32 },
+    PresentationFeedback {
+        wire_surface: u32,
+        internal_fb_id: u32,
+    },
+}
+
+#[derive(Debug)]
+struct DeferredSurfaceOp {
+    wire_object_id: u32,
+    opcode: u16,
+    payload: DeferredPayload,
+    held_refs: Vec<u32>,
+    commit_sync: Option<DeferredCommitSync>,
+}
+
+#[derive(Debug)]
+enum HeldDestroyKind {
+    WlBuffer { internal_id: u32 },
+    SyncobjTimeline { internal_id: u32 },
+    Other,
+}
+
+#[derive(Debug)]
+struct HeldDestroy {
+    wire_object_id: u32,
+    opcode: u16,
+    payload: Vec<u8>,
+    kind: HeldDestroyKind,
+}
+
+#[derive(Debug)]
+struct WireIdMap {
+    internal_to_wire: HashMap<u32, u32>,
+    wire_to_internal: HashMap<u32, u32>,
+    next_wire_id: u32,
+    freed_wire_ids: BTreeSet<u32>,
+}
+
+impl WireIdMap {
+    fn new() -> Self {
+        Self {
+            internal_to_wire: HashMap::new(),
+            wire_to_internal: HashMap::new(),
+            next_wire_id: 2,
+            freed_wire_ids: BTreeSet::new(),
+        }
+    }
+
+    fn alloc(&mut self, internal_id: u32) -> Result<u32, BridgeError> {
+        let wire_id = if let Some(reused) = self.freed_wire_ids.pop_first() {
+            reused
+        } else {
+            if self.next_wire_id >= WL_MAP_MAX_OBJECTS {
+                return Err(BridgeError::WireIdExhausted);
+            }
+            let id = self.next_wire_id;
+            self.next_wire_id += 1;
+            id
+        };
+        if let Some(old_wire) = self.internal_to_wire.insert(internal_id, wire_id) {
+            let removed = self.wire_to_internal.remove(&old_wire);
+            debug_assert_eq!(removed, Some(internal_id));
+        }
+        let prev_internal = self.wire_to_internal.insert(wire_id, internal_id);
+        debug_assert!(prev_internal.is_none());
+        Ok(wire_id)
+    }
+
+    fn to_wire(&self, internal_id: u32) -> Result<u32, BridgeError> {
+        if internal_id == 0 || internal_id == WL_DISPLAY_ID || internal_id >= SERVER_ID_START {
+            return Ok(internal_id);
+        }
+        self.internal_to_wire
+            .get(&internal_id)
+            .copied()
+            .ok_or(BridgeError::UnknownObject(internal_id))
+    }
+
+    fn to_internal(&self, wire_id: u32) -> Result<u32, BridgeError> {
+        if wire_id == 0 || wire_id == WL_DISPLAY_ID || wire_id >= SERVER_ID_START {
+            return Ok(wire_id);
+        }
+        self.wire_to_internal
+            .get(&wire_id)
+            .copied()
+            .ok_or(BridgeError::UnknownObject(wire_id))
+    }
+
+    fn free_wire(&mut self, wire_id: u32) -> Option<u32> {
+        let internal_id = self.wire_to_internal.remove(&wire_id)?;
+        if self.internal_to_wire.get(&internal_id) == Some(&wire_id) {
+            let removed = self.internal_to_wire.remove(&internal_id);
+            debug_assert_eq!(removed, Some(wire_id));
+        }
+        if (2..self.next_wire_id).contains(&wire_id) {
+            let inserted = self.freed_wire_ids.insert(wire_id);
+            debug_assert!(inserted);
+        }
+        Some(internal_id)
+    }
+}
+
 #[derive(Debug)]
 struct XwmState {
     channel: XwmChannel,
+    id_map: WireIdMap,
     xdg_wm_base_bound: bool,
     subcompositor_bound: bool,
     next_synthetic_id: u32,
     by_x11_window: HashMap<u32, SyntheticWindow>,
     toplevel_to_x11: HashMap<u32, u32>,
+    xdg_surface_to_wl: HashMap<u32, u32>,
+    wl_surface_to_x11: HashMap<u32, u32>,
+    ready_surfaces: HashSet<u32>,
+    deferred_surface_ops: HashMap<u32, Vec<DeferredSurfaceOp>>,
+    deferred_refcounts: HashMap<u32, usize>,
+    held_destroys: HashMap<u32, HeldDestroy>,
     pending_attaches: Vec<PendingAttach>,
 }
 
@@ -255,11 +399,18 @@ impl XwmState {
     fn new(channel: XwmChannel) -> Self {
         Self {
             channel,
+            id_map: WireIdMap::new(),
             xdg_wm_base_bound: false,
             subcompositor_bound: false,
             next_synthetic_id: SYNTHETIC_DYNAMIC_START,
             by_x11_window: HashMap::new(),
             toplevel_to_x11: HashMap::new(),
+            xdg_surface_to_wl: HashMap::new(),
+            wl_surface_to_x11: HashMap::new(),
+            ready_surfaces: HashSet::new(),
+            deferred_surface_ops: HashMap::new(),
+            deferred_refcounts: HashMap::new(),
+            held_destroys: HashMap::new(),
             pending_attaches: Vec::new(),
         }
     }
@@ -271,6 +422,79 @@ impl XwmState {
         }
         self.next_synthetic_id += 1;
         Ok(id)
+    }
+
+    fn remove_window_by_x11(&mut self, x11_window: u32) -> Option<SyntheticWindow> {
+        let win = self.by_x11_window.remove(&x11_window)?;
+        let rev = self.toplevel_to_x11.remove(&win.xdg_toplevel);
+        debug_assert_eq!(rev, Some(x11_window));
+        let surf_rev = self.xdg_surface_to_wl.remove(&win.xdg_surface);
+        debug_assert_eq!(surf_rev, Some(win.wl_surface));
+        let wl_rev = self.wl_surface_to_x11.remove(&win.wl_surface);
+        debug_assert_eq!(wl_rev, Some(x11_window));
+        set_remove(&mut self.ready_surfaces, &win.wl_surface);
+        Some(win)
+    }
+
+    fn remove_window_by_surface(&mut self, wl_surface_id: u32) -> Option<SyntheticWindow> {
+        let x11_window = self.wl_surface_to_x11.get(&wl_surface_id).copied()?;
+        self.remove_window_by_x11(x11_window)
+    }
+
+    fn push_deferred_op(&mut self, surface_id: u32, op: DeferredSurfaceOp) {
+        for &ref_id in &op.held_refs {
+            *self.deferred_refcounts.entry(ref_id).or_insert(0) += 1;
+        }
+        self.deferred_surface_ops
+            .entry(surface_id)
+            .or_default()
+            .push(op);
+    }
+
+    fn translate_request(
+        &mut self,
+        objects: &HashMap<u32, ObjectEntry>,
+        object_id: u32,
+        opcode: u16,
+        payload: Vec<u8>,
+    ) -> Result<(u32, Vec<u8>), BridgeError> {
+        let interface = objects
+            .get(&object_id)
+            .map(|entry| entry.interface)
+            .ok_or(BridgeError::UnknownObject(object_id))?;
+        let msg_spec = schema::spec(interface, Direction::Request, opcode).ok_or(
+            BridgeError::Schema(SchemaError::UnknownOpcode {
+                interface,
+                direction: Direction::Request,
+                opcode,
+            }),
+        )?;
+        let wire_obj = self.id_map.to_wire(object_id)?;
+        let wire_bytes = rewrite_payload_to_wire(msg_spec, payload, &mut self.id_map)?;
+        Ok((wire_obj, wire_bytes))
+    }
+
+    fn defer_wire_op(
+        &mut self,
+        objects: &HashMap<u32, ObjectEntry>,
+        surface_id: u32,
+        msg: WireMessage,
+        held_refs: Vec<u32>,
+        commit_sync: Option<DeferredCommitSync>,
+    ) -> Result<(), BridgeError> {
+        let (wire_object_id, wire_payload) =
+            self.translate_request(objects, msg.object_id, msg.opcode, msg.payload)?;
+        self.push_deferred_op(
+            surface_id,
+            DeferredSurfaceOp {
+                wire_object_id,
+                opcode: msg.opcode,
+                payload: DeferredPayload::Wire(wire_payload),
+                held_refs,
+                commit_sync,
+            },
+        );
+        Ok(())
     }
 }
 
@@ -284,11 +508,12 @@ pub struct Bridge {
     client_writer: WireWriter,
     host_reader: FrameReader,
     host_writer: FrameWriter,
-    objects: HashMap<u32, Interface>,
+    objects: HashMap<u32, ObjectEntry>,
     dmabuf_params: HashMap<u32, DmabufParamsState>,
     dmabuf_buffers: HashMap<u32, Vec<DisplayToken>>,
     syncobj_timelines: HashMap<u32, SyncobjTimelineState>,
     syncobj_surfaces: HashMap<u32, u32>,
+    viewports: HashMap<u32, u32>,
     shm_pools: HashMap<u32, ShmPoolState>,
     shm_buffers: HashMap<u32, ShmBufferState>,
     surfaces: HashMap<u32, SurfaceState>,
@@ -313,7 +538,13 @@ impl Bridge {
         set_nonblocking(host_stream.as_fd()).map_err(BridgeError::Io)?;
 
         let mut objects = HashMap::new();
-        let prev = objects.insert(WL_DISPLAY_ID, Interface::WlDisplay);
+        let prev = objects.insert(
+            WL_DISPLAY_ID,
+            ObjectEntry {
+                interface: Interface::WlDisplay,
+                client_destroyed: false,
+            },
+        );
         debug_assert!(prev.is_none());
 
         Ok(Self {
@@ -330,6 +561,7 @@ impl Bridge {
             dmabuf_buffers: HashMap::new(),
             syncobj_timelines: HashMap::new(),
             syncobj_surfaces: HashMap::new(),
+            viewports: HashMap::new(),
             shm_pools: HashMap::new(),
             shm_buffers: HashMap::new(),
             surfaces: HashMap::new(),
@@ -568,7 +800,7 @@ impl Bridge {
             let interface = self
                 .objects
                 .get(&header.object_id)
-                .copied()
+                .map(|entry| entry.interface)
                 .ok_or(BridgeError::UnknownObject(header.object_id))?;
             let msg_spec = schema::spec(interface, Direction::Request, header.opcode).ok_or(
                 BridgeError::Schema(SchemaError::UnknownOpcode {
@@ -602,31 +834,88 @@ impl Bridge {
             if self.xwm.is_some() && new_id >= SYNTHETIC_ID_BASE {
                 return Err(BridgeError::ReservedObjectId(new_id));
             }
-            let prev = self.objects.insert(new_id, new_iface);
-            if let Some(old_iface) = prev {
+            let prev = self.objects.insert(
+                new_id,
+                ObjectEntry {
+                    interface: new_iface,
+                    client_destroyed: false,
+                },
+            );
+            if let Some(old_entry) = prev {
                 vm_log::log!(
-                    "guest reused Wayland object ID {new_id} (was {old_iface}, now {new_iface})"
+                    "guest reused Wayland object ID {new_id} (was {}, now {new_iface})",
+                    old_entry.interface
                 );
             }
+        }
+        if inspected.is_destructor {
+            self.mark_object_destroyed(msg.object_id);
         }
 
         match interface {
             Interface::ZwpLinuxBufferParamsV1 => self.handle_dmabuf_params_request(msg),
             Interface::WlBuffer if msg.opcode == WL_BUFFER_REQ_DESTROY => {
-                if let Some(tokens) = self.dmabuf_buffers.remove(&msg.object_id) {
-                    self.release_buffer_tokens(&tokens)?;
+                if let Some(payload) = self.hold_destroy_if_referenced(
+                    msg.object_id,
+                    msg.opcode,
+                    msg.payload,
+                    HeldDestroyKind::WlBuffer {
+                        internal_id: msg.object_id,
+                    },
+                )? {
+                    if let Some(tokens) = self.dmabuf_buffers.remove(&msg.object_id) {
+                        self.release_buffer_tokens(&tokens)?;
+                    }
+                    let removed_shm = self.shm_buffers.remove(&msg.object_id);
+                    drop(removed_shm);
+                    self.enqueue_wl_to_host(msg.object_id, msg.opcode, payload)
+                } else {
+                    Ok(())
                 }
-                let removed_shm = self.shm_buffers.remove(&msg.object_id);
-                drop(removed_shm);
-                self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)
+            }
+            Interface::WlRegion if msg.opcode == WL_REGION_REQ_DESTROY => {
+                if let Some(payload) = self.hold_destroy_if_referenced(
+                    msg.object_id,
+                    msg.opcode,
+                    msg.payload,
+                    HeldDestroyKind::Other,
+                )? {
+                    self.enqueue_wl_to_host(msg.object_id, msg.opcode, payload)
+                } else {
+                    Ok(())
+                }
             }
             Interface::WpLinuxDrmSyncobjManagerV1
             | Interface::WpLinuxDrmSyncobjTimelineV1
             | Interface::WpLinuxDrmSyncobjSurfaceV1 => {
                 self.handle_syncobj_request(interface, msg)
             }
+            Interface::WpViewporter | Interface::WpViewport => {
+                self.handle_viewport_request(interface, msg)
+            }
+            Interface::WpPresentation => self.handle_presentation_request(msg),
             Interface::WlShm | Interface::WlShmPool => self.handle_shm_request(interface, msg),
             Interface::WlSurface => self.handle_surface_request(msg),
+            Interface::WlSubcompositor if msg.opcode == WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE => {
+                let mut ar = ArgReader::new(&msg.payload);
+                ar.skip_word().map_err(BridgeError::Wire)?;
+                let surface_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)?;
+                if self.is_live_surface(surface_id) {
+                    self.mark_surface_ready(surface_id)?;
+                }
+                Ok(())
+            }
+            Interface::WlPointer if msg.opcode == WL_POINTER_REQ_SET_CURSOR => {
+                let mut ar = ArgReader::new(&msg.payload);
+                ar.skip_word().map_err(BridgeError::Wire)?;
+                let surface_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)?;
+                if surface_id != 0 && self.is_live_surface(surface_id) {
+                    self.mark_surface_ready(surface_id)?;
+                }
+                Ok(())
+            }
             _ => self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload),
         }
     }
@@ -687,29 +976,155 @@ impl Bridge {
                 self.handle_syncobj_import_timeline(msg)
             }
             (Interface::WpLinuxDrmSyncobjTimelineV1, SYNCOBJ_TIMELINE_REQ_DESTROY) => {
-                if let Some(tl) = self.syncobj_timelines.remove(&msg.object_id) {
-                    let exporter = self
-                        .exporter
-                        .as_mut()
-                        .ok_or(BridgeError::ExporterUnavailable)?;
-                    exporter
-                        .release_timeline(tl.token, tl.drm_handle)
-                        .map_err(BridgeError::Export)?;
+                if let Some(payload) = self.hold_destroy_if_referenced(
+                    msg.object_id,
+                    msg.opcode,
+                    msg.payload,
+                    HeldDestroyKind::SyncobjTimeline {
+                        internal_id: msg.object_id,
+                    },
+                )? {
+                    if let Some(tl) = self.syncobj_timelines.remove(&msg.object_id) {
+                        let exporter = self
+                            .exporter
+                            .as_mut()
+                            .ok_or(BridgeError::ExporterUnavailable)?;
+                        exporter
+                            .release_timeline(tl.token, tl.drm_handle)
+                            .map_err(BridgeError::Export)?;
+                    }
+                    self.enqueue_wl_to_host(msg.object_id, msg.opcode, payload)
+                } else {
+                    Ok(())
                 }
-                self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)
             }
             (Interface::WpLinuxDrmSyncobjSurfaceV1, SYNCOBJ_SURFACE_REQ_DESTROY) => {
                 if self.syncobj_surfaces.remove(&msg.object_id).is_none() {
                     vm_log::log!("destroyed untracked syncobj surface {}", msg.object_id);
                 }
+                if let Some(payload) = self.hold_destroy_if_referenced(
+                    msg.object_id,
+                    msg.opcode,
+                    msg.payload,
+                    HeldDestroyKind::Other,
+                )? {
+                    self.enqueue_wl_to_host(msg.object_id, msg.opcode, payload)
+                } else {
+                    Ok(())
+                }
+            }
+            (
+                Interface::WpLinuxDrmSyncobjSurfaceV1,
+                SYNCOBJ_SURFACE_REQ_SET_ACQUIRE_POINT | SYNCOBJ_SURFACE_REQ_SET_RELEASE_POINT,
+            ) => {
+                let is_acquire = msg.opcode == SYNCOBJ_SURFACE_REQ_SET_ACQUIRE_POINT;
+                let (wl_surface_id, timeline_id) =
+                    self.record_syncobj_point(msg.object_id, &msg.payload, is_acquire)?;
+                if let Some(xwm) = unready_surface_xwm(&self.objects, &mut self.xwm, wl_surface_id)
+                {
+                    let held_refs = vec![msg.object_id, timeline_id];
+                    return xwm.defer_wire_op(&self.objects, wl_surface_id, msg, held_refs, None);
+                }
                 self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)
             }
-            (Interface::WpLinuxDrmSyncobjSurfaceV1, SYNCOBJ_SURFACE_REQ_SET_ACQUIRE_POINT) => {
-                self.record_syncobj_point(msg.object_id, &msg.payload, true)?;
+            _ => self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload),
+        }
+    }
+
+    fn handle_viewport_request(
+        &mut self,
+        interface: Interface,
+        msg: WireMessage,
+    ) -> Result<(), BridgeError> {
+        match (interface, msg.opcode) {
+            (Interface::WpViewporter, WP_VIEWPORTER_REQ_GET_VIEWPORT) => {
+                let mut ar = ArgReader::new(&msg.payload);
+                let viewport_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                let wl_surface_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                if let Some(old_surface) = self.viewports.insert(viewport_id, wl_surface_id) {
+                    vm_log::log!(
+                        "viewport {viewport_id} reassigned from {old_surface} to {wl_surface_id}"
+                    );
+                }
                 self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)
             }
-            (Interface::WpLinuxDrmSyncobjSurfaceV1, SYNCOBJ_SURFACE_REQ_SET_RELEASE_POINT) => {
-                self.record_syncobj_point(msg.object_id, &msg.payload, false)?;
+            (Interface::WpViewport, WP_VIEWPORT_REQ_DESTROY) => {
+                if self.viewports.remove(&msg.object_id).is_none() {
+                    vm_log::log!("destroyed untracked viewport {}", msg.object_id);
+                }
+                if let Some(payload) = self.hold_destroy_if_referenced(
+                    msg.object_id,
+                    msg.opcode,
+                    msg.payload,
+                    HeldDestroyKind::Other,
+                )? {
+                    self.enqueue_wl_to_host(msg.object_id, msg.opcode, payload)
+                } else {
+                    Ok(())
+                }
+            }
+            (
+                Interface::WpViewport,
+                WP_VIEWPORT_REQ_SET_SOURCE | WP_VIEWPORT_REQ_SET_DESTINATION,
+            ) => {
+                if let Some(&wl_surface_id) = self.viewports.get(&msg.object_id) {
+                    if let Some(xwm) =
+                        unready_surface_xwm(&self.objects, &mut self.xwm, wl_surface_id)
+                    {
+                        let held_refs = vec![msg.object_id];
+                        return xwm.defer_wire_op(
+                            &self.objects,
+                            wl_surface_id,
+                            msg,
+                            held_refs,
+                            None,
+                        );
+                    }
+                }
+                self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)
+            }
+            _ => self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload),
+        }
+    }
+
+    fn handle_presentation_request(&mut self, msg: WireMessage) -> Result<(), BridgeError> {
+        match msg.opcode {
+            WP_PRESENTATION_REQ_DESTROY => {
+                if let Some(payload) = self.hold_destroy_if_referenced(
+                    msg.object_id,
+                    msg.opcode,
+                    msg.payload,
+                    HeldDestroyKind::Other,
+                )? {
+                    self.enqueue_wl_to_host(msg.object_id, msg.opcode, payload)
+                } else {
+                    Ok(())
+                }
+            }
+            WP_PRESENTATION_REQ_FEEDBACK => {
+                let mut ar = ArgReader::new(&msg.payload);
+                let wl_surface_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                let internal_fb_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                ar.finish().map_err(BridgeError::Wire)?;
+                if let Some(xwm) = unready_surface_xwm(&self.objects, &mut self.xwm, wl_surface_id)
+                {
+                    let wire_object_id = xwm.id_map.to_wire(msg.object_id)?;
+                    let wire_surface = xwm.id_map.to_wire(wl_surface_id)?;
+                    xwm.push_deferred_op(
+                        wl_surface_id,
+                        DeferredSurfaceOp {
+                            wire_object_id,
+                            opcode: msg.opcode,
+                            payload: DeferredPayload::PresentationFeedback {
+                                wire_surface,
+                                internal_fb_id,
+                            },
+                            held_refs: vec![msg.object_id],
+                            commit_sync: None,
+                        },
+                    );
+                    return Ok(());
+                }
                 self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)
             }
             _ => self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload),
@@ -750,26 +1165,306 @@ impl Bridge {
     }
 
     fn handle_surface_request(&mut self, msg: WireMessage) -> Result<(), BridgeError> {
+        let surface_id = msg.object_id;
         match msg.opcode {
             WL_SURFACE_REQ_ATTACH => {
                 let mut ar = ArgReader::new(&msg.payload);
                 let buffer_id = ar.read_u32().map_err(BridgeError::Wire)?;
-                let surface = self.surfaces.entry(msg.object_id).or_default();
-                surface.buffer = (buffer_id != 0).then_some(buffer_id);
-                self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)
+                self.surfaces.entry(surface_id).or_default().buffer =
+                    (buffer_id != 0).then_some(buffer_id);
+                if let Some(xwm) = unready_surface_xwm(&self.objects, &mut self.xwm, surface_id) {
+                    let held_refs = if buffer_id != 0 {
+                        vec![buffer_id]
+                    } else {
+                        Vec::new()
+                    };
+                    return xwm.defer_wire_op(&self.objects, surface_id, msg, held_refs, None);
+                }
+                self.enqueue_wl_to_host(surface_id, msg.opcode, msg.payload)
+            }
+            WL_SURFACE_REQ_FRAME | WL_SURFACE_REQ_GET_RELEASE => {
+                if let Some(xwm) = unready_surface_xwm(&self.objects, &mut self.xwm, surface_id) {
+                    let mut ar = ArgReader::new(&msg.payload);
+                    let internal_cb_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                    ar.finish().map_err(BridgeError::Wire)?;
+                    let wire_object_id = xwm.id_map.to_wire(surface_id)?;
+                    xwm.push_deferred_op(
+                        surface_id,
+                        DeferredSurfaceOp {
+                            wire_object_id,
+                            opcode: msg.opcode,
+                            payload: DeferredPayload::SurfaceCallback { internal_cb_id },
+                            held_refs: Vec::new(),
+                            commit_sync: None,
+                        },
+                    );
+                    return Ok(());
+                }
+                self.enqueue_wl_to_host(surface_id, msg.opcode, msg.payload)
+            }
+            WL_SURFACE_REQ_SET_OPAQUE_REGION | WL_SURFACE_REQ_SET_INPUT_REGION => {
+                if let Some(xwm) = unready_surface_xwm(&self.objects, &mut self.xwm, surface_id) {
+                    let mut ar = ArgReader::new(&msg.payload);
+                    let region_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                    ar.finish().map_err(BridgeError::Wire)?;
+                    let held_refs = if region_id != 0 {
+                        vec![region_id]
+                    } else {
+                        Vec::new()
+                    };
+                    return xwm.defer_wire_op(&self.objects, surface_id, msg, held_refs, None);
+                }
+                self.enqueue_wl_to_host(surface_id, msg.opcode, msg.payload)
             }
             WL_SURFACE_REQ_COMMIT => {
-                self.handle_surface_commit(msg.object_id)?;
-                self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)
-            }
-            WL_SURFACE_REQ_DESTROY => {
-                if self.surfaces.remove(&msg.object_id).is_none() {
-                    debug_assert!(!self.surfaces.contains_key(&msg.object_id));
+                let commit_sync = self.take_surface_commit_sync(surface_id)?;
+                if let Some(xwm) = unready_surface_xwm(&self.objects, &mut self.xwm, surface_id) {
+                    let held_refs = commit_sync
+                        .as_ref()
+                        .and_then(|sync| sync.buffer)
+                        .map(|(buf_id, _)| vec![buf_id])
+                        .unwrap_or_default();
+                    return xwm.defer_wire_op(
+                        &self.objects,
+                        surface_id,
+                        msg,
+                        held_refs,
+                        commit_sync,
+                    );
                 }
-                self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload)
+                if let Some(sync) = commit_sync {
+                    self.run_commit_sync(sync)?;
+                }
+                self.enqueue_wl_to_host(surface_id, msg.opcode, msg.payload)
             }
-            _ => self.enqueue_wl_to_host(msg.object_id, msg.opcode, msg.payload),
+            WL_SURFACE_REQ_DESTROY => self.handle_surface_destroy(msg),
+            _ => {
+                if let Some(xwm) = unready_surface_xwm(&self.objects, &mut self.xwm, surface_id) {
+                    return xwm.defer_wire_op(&self.objects, surface_id, msg, Vec::new(), None);
+                }
+                self.enqueue_wl_to_host(surface_id, msg.opcode, msg.payload)
+            }
         }
+    }
+
+    fn handle_surface_destroy(&mut self, msg: WireMessage) -> Result<(), BridgeError> {
+        let surface_id = msg.object_id;
+        if self.surfaces.remove(&surface_id).is_none() {
+            debug_assert!(!self.surfaces.contains_key(&surface_id));
+        }
+        let synthetic_win = if let Some(xwm) = self.xwm.as_mut() {
+            set_remove(&mut xwm.ready_surfaces, &surface_id);
+            xwm.pending_attaches
+                .retain(|item| item.wl_surface_id != surface_id);
+            xwm.remove_window_by_surface(surface_id)
+        } else {
+            None
+        };
+        self.discard_deferred_surface_ops(surface_id)?;
+        if let Some(win) = synthetic_win {
+            self.destroy_synthetic_window(win)?;
+        }
+        self.enqueue_wl_to_host(surface_id, msg.opcode, msg.payload)
+    }
+
+    fn is_live_surface(&self, surface_id: u32) -> bool {
+        self.objects
+            .get(&surface_id)
+            .is_some_and(|entry| entry.interface == Interface::WlSurface && !entry.client_destroyed)
+    }
+
+    fn mark_object_destroyed(&mut self, object_id: u32) {
+        if let Some(entry) = self.objects.get_mut(&object_id) {
+            entry.client_destroyed = true;
+        }
+    }
+
+    fn hold_destroy_if_referenced(
+        &mut self,
+        object_id: u32,
+        opcode: u16,
+        payload: Vec<u8>,
+        kind: HeldDestroyKind,
+    ) -> Result<Option<Vec<u8>>, BridgeError> {
+        let is_referenced = self
+            .xwm
+            .as_ref()
+            .is_some_and(|xwm| xwm.deferred_refcounts.contains_key(&object_id));
+        if !is_referenced {
+            return Ok(Some(payload));
+        }
+        let (wire_object_id, wire_payload) = self.translate_to_wire(object_id, opcode, payload)?;
+        if let Some(xwm) = self.xwm.as_mut() {
+            let prev = xwm.held_destroys.insert(
+                object_id,
+                HeldDestroy {
+                    wire_object_id,
+                    opcode,
+                    payload: wire_payload,
+                    kind,
+                },
+            );
+            debug_assert!(prev.is_none());
+        }
+        Ok(None)
+    }
+
+    fn release_deferred_refs(&mut self, held_refs: Vec<u32>) -> Result<(), BridgeError> {
+        let mut to_flush = Vec::new();
+        if let Some(xwm) = self.xwm.as_mut() {
+            for ref_id in held_refs {
+                let mut hit_zero = false;
+                if let Some(count) = xwm.deferred_refcounts.get_mut(&ref_id) {
+                    *count -= 1;
+                    if *count == 0 {
+                        hit_zero = true;
+                    }
+                }
+                if hit_zero {
+                    let removed_count = xwm.deferred_refcounts.remove(&ref_id);
+                    debug_assert_eq!(removed_count, Some(0));
+                    if let Some(held) = xwm.held_destroys.remove(&ref_id) {
+                        to_flush.push(held);
+                    }
+                }
+            }
+        }
+        for held in to_flush {
+            self.finish_held_destroy(held)?;
+        }
+        Ok(())
+    }
+
+    fn finish_held_destroy(&mut self, held: HeldDestroy) -> Result<(), BridgeError> {
+        match held.kind {
+            HeldDestroyKind::WlBuffer { internal_id } => {
+                if let Some(tokens) = self.dmabuf_buffers.remove(&internal_id) {
+                    self.release_buffer_tokens(&tokens)?;
+                }
+                let removed_shm = self.shm_buffers.remove(&internal_id);
+                drop(removed_shm);
+            }
+            HeldDestroyKind::SyncobjTimeline { internal_id } => {
+                if let Some(tl) = self.syncobj_timelines.remove(&internal_id) {
+                    let exporter = self
+                        .exporter
+                        .as_mut()
+                        .ok_or(BridgeError::ExporterUnavailable)?;
+                    exporter
+                        .release_timeline(tl.token, tl.drm_handle)
+                        .map_err(BridgeError::Export)?;
+                }
+            }
+            HeldDestroyKind::Other => {}
+        }
+        self.enqueue_translated_wl_to_host(held.wire_object_id, held.opcode, held.payload)
+    }
+
+    fn enqueue_client_delete_id(&mut self, internal_id: u32) -> Result<(), BridgeError> {
+        let mut aw = ArgWriter::new();
+        aw.write_u32(internal_id);
+        self.client_writer
+            .enqueue(WireMessage {
+                object_id: WL_DISPLAY_ID,
+                opcode: WL_DISPLAY_EVENT_DELETE_ID,
+                payload: aw.into_bytes(),
+                fds: Vec::new(),
+            })
+            .map_err(BridgeError::Wire)
+    }
+
+    fn discard_deferred_surface_ops(&mut self, surface_id: u32) -> Result<(), BridgeError> {
+        let deferred = self
+            .xwm
+            .as_mut()
+            .and_then(|xwm| xwm.deferred_surface_ops.remove(&surface_id));
+        let Some(ops) = deferred else {
+            return Ok(());
+        };
+        let mut all_refs = Vec::new();
+        for op in ops {
+            match op.payload {
+                DeferredPayload::Wire(_) => {}
+                DeferredPayload::SurfaceCallback { internal_cb_id } => {
+                    let removed = self.objects.remove(&internal_cb_id);
+                    debug_assert!(removed.is_some());
+                    let mut aw = ArgWriter::new();
+                    aw.write_u32(0);
+                    self.client_writer
+                        .enqueue(WireMessage {
+                            object_id: internal_cb_id,
+                            opcode: WL_CALLBACK_EVENT_DONE,
+                            payload: aw.into_bytes(),
+                            fds: Vec::new(),
+                        })
+                        .map_err(BridgeError::Wire)?;
+                    self.enqueue_client_delete_id(internal_cb_id)?;
+                }
+                DeferredPayload::PresentationFeedback { internal_fb_id, .. } => {
+                    let removed = self.objects.remove(&internal_fb_id);
+                    debug_assert!(removed.is_some());
+                    self.client_writer
+                        .enqueue(WireMessage {
+                            object_id: internal_fb_id,
+                            opcode: WP_PRESENTATION_FEEDBACK_EVENT_DISCARDED,
+                            payload: Vec::new(),
+                            fds: Vec::new(),
+                        })
+                        .map_err(BridgeError::Wire)?;
+                    self.enqueue_client_delete_id(internal_fb_id)?;
+                }
+            }
+            all_refs.extend(op.held_refs);
+        }
+        self.release_deferred_refs(all_refs)
+    }
+
+    fn mark_surface_ready(&mut self, surface_id: u32) -> Result<(), BridgeError> {
+        let deferred = {
+            let Some(xwm) = self.xwm.as_mut() else {
+                return Ok(());
+            };
+            set_insert(&mut xwm.ready_surfaces, surface_id);
+            xwm.deferred_surface_ops.remove(&surface_id)
+        };
+        let Some(ops) = deferred else {
+            return Ok(());
+        };
+        let mut all_refs = Vec::new();
+        for op in ops {
+            if let Some(commit_sync) = op.commit_sync {
+                self.run_commit_sync(commit_sync)?;
+            }
+            let wire_payload = match op.payload {
+                DeferredPayload::Wire(bytes) => bytes,
+                DeferredPayload::SurfaceCallback { internal_cb_id } => {
+                    let wire_cb_id = self.alloc_wire_id(internal_cb_id)?;
+                    let mut aw = ArgWriter::new();
+                    aw.write_u32(wire_cb_id);
+                    aw.into_bytes()
+                }
+                DeferredPayload::PresentationFeedback {
+                    wire_surface,
+                    internal_fb_id,
+                } => {
+                    let wire_fb_id = self.alloc_wire_id(internal_fb_id)?;
+                    let mut aw = ArgWriter::new();
+                    aw.write_u32(wire_surface);
+                    aw.write_u32(wire_fb_id);
+                    aw.into_bytes()
+                }
+            };
+            self.enqueue_translated_wl_to_host(op.wire_object_id, op.opcode, wire_payload)?;
+            all_refs.extend(op.held_refs);
+        }
+        self.release_deferred_refs(all_refs)
+    }
+
+    fn destroy_synthetic_window(&mut self, win: SyntheticWindow) -> Result<(), BridgeError> {
+        self.mark_object_destroyed(win.xdg_toplevel);
+        self.mark_object_destroyed(win.xdg_surface);
+        self.enqueue_wl_to_host(win.xdg_toplevel, XDG_TOPLEVEL_REQ_DESTROY, Vec::new())?;
+        self.enqueue_wl_to_host(win.xdg_surface, XDG_SURFACE_REQ_DESTROY, Vec::new())
     }
 
     fn handle_dmabuf_add(&mut self, msg: WireMessage) -> Result<(), BridgeError> {
@@ -819,9 +1514,10 @@ impl Bridge {
             tok
         };
 
+        let wire_params_id = self.to_wire_id(msg.object_id)?;
         self.host_writer
             .enqueue(&GuestToHost::DmabufAdd {
-                params_id: msg.object_id,
+                params_id: wire_params_id,
                 token,
                 plane_idx,
                 offset,
@@ -863,10 +1559,12 @@ impl Bridge {
                 .map_err(BridgeError::Export)?;
         }
 
+        let wire_manager_id = self.to_wire_id(msg.object_id)?;
+        let wire_timeline_id = self.alloc_wire_id(timeline_id)?;
         self.host_writer
             .enqueue(&GuestToHost::SyncobjImportTimeline {
-                manager_id: msg.object_id,
-                timeline_id,
+                manager_id: wire_manager_id,
+                timeline_id: wire_timeline_id,
                 token,
             })
             .map_err(BridgeError::Vsock)
@@ -877,7 +1575,7 @@ impl Bridge {
         syncobj_surface_id: u32,
         payload: &[u8],
         is_acquire: bool,
-    ) -> Result<(), BridgeError> {
+    ) -> Result<(u32, u32), BridgeError> {
         let mut ar = ArgReader::new(payload);
         let timeline_id = ar.read_u32().map_err(BridgeError::Wire)?;
         let point_hi = ar.read_u32().map_err(BridgeError::Wire)?;
@@ -897,7 +1595,7 @@ impl Bridge {
         } else {
             surface.release = Some((timeline.token, point));
         }
-        Ok(())
+        Ok((wl_surface_id, timeline_id))
     }
 
     fn handle_shm_create_pool(&mut self, msg: WireMessage) -> Result<(), BridgeError> {
@@ -927,10 +1625,12 @@ impl Bridge {
         );
         drop(prev);
 
+        let wire_shm_id = self.to_wire_id(msg.object_id)?;
+        let wire_pool_id = self.alloc_wire_id(pool_id)?;
         self.host_writer
             .enqueue(&GuestToHost::ShmCreatePool {
-                shm_id: msg.object_id,
-                pool_id,
+                shm_id: wire_shm_id,
+                pool_id: wire_pool_id,
                 size,
             })
             .map_err(BridgeError::Vsock)
@@ -971,7 +1671,6 @@ impl Bridge {
         let prev = self.shm_buffers.insert(
             buffer_id,
             ShmBufferState {
-                pool_id: msg.object_id,
                 backing_fd: Arc::clone(&pool.fd),
                 offset: offset_u32,
                 byte_len,
@@ -981,15 +1680,39 @@ impl Bridge {
         Ok(())
     }
 
-    fn handle_surface_commit(&mut self, surface_id: u32) -> Result<(), BridgeError> {
+    fn take_surface_commit_sync(
+        &mut self,
+        surface_id: u32,
+    ) -> Result<Option<DeferredCommitSync>, BridgeError> {
         let Some(surface) = self.surfaces.get_mut(&surface_id) else {
-            return Ok(());
+            return Ok(None);
         };
         let pending_buffer = surface.buffer.take();
         let pending_acquire = surface.acquire.take();
         let pending_release = surface.release.take();
+        if pending_buffer.is_none() && pending_acquire.is_none() && pending_release.is_none() {
+            return Ok(None);
+        }
+        let buffer = match pending_buffer {
+            Some(buf_id) => {
+                let wire_shm_id = if self.shm_buffers.contains_key(&buf_id) {
+                    Some(self.to_wire_id(buf_id)?)
+                } else {
+                    None
+                };
+                Some((buf_id, wire_shm_id))
+            }
+            None => None,
+        };
+        Ok(Some(DeferredCommitSync {
+            buffer,
+            acquire: pending_acquire,
+            release: pending_release,
+        }))
+    }
 
-        if let Some(buffer_id) = pending_buffer {
+    fn run_commit_sync(&mut self, sync: DeferredCommitSync) -> Result<(), BridgeError> {
+        if let Some((buffer_id, wire_shm_id)) = sync.buffer {
             if let Some(tokens) = self.dmabuf_buffers.get(&buffer_id).cloned() {
                 let exporter = self
                     .exporter
@@ -1002,10 +1725,13 @@ impl Bridge {
                     }
                 }
             } else if let Some(shm) = self.shm_buffers.get(&buffer_id) {
-                let pool_id = shm.pool_id;
                 let base_offset = shm.offset;
                 let total_len = shm.byte_len;
                 let backing_fd = Arc::clone(&shm.backing_fd);
+                let wire_buffer_id = match wire_shm_id {
+                    Some(id) => id,
+                    None => self.to_wire_id(buffer_id)?,
+                };
 
                 let mut written = 0usize;
                 while written < total_len {
@@ -1018,8 +1744,8 @@ impl Bridge {
                     let bytes =
                         pread_exact(backing_fd.as_fd(), u64::from(chunk_offset), chunk_len)?;
                     self.host_writer
-                        .enqueue(&GuestToHost::ShmPoolWrite {
-                            pool_id,
+                        .enqueue(&GuestToHost::ShmBufferWrite {
+                            buffer_id: wire_buffer_id,
                             offset: chunk_offset,
                             bytes,
                         })
@@ -1029,7 +1755,7 @@ impl Bridge {
             }
         }
 
-        if let Some((token, point)) = pending_acquire {
+        if let Some((token, point)) = sync.acquire {
             let exporter = self
                 .exporter
                 .as_mut()
@@ -1039,7 +1765,7 @@ impl Bridge {
                 .map_err(BridgeError::Export)?;
         }
 
-        if let Some((token, point)) = pending_release {
+        if let Some((token, point)) = sync.release {
             let exporter = self
                 .exporter
                 .as_mut()
@@ -1071,17 +1797,60 @@ impl Bridge {
         Ok(())
     }
 
+    fn to_wire_id(&self, internal_id: u32) -> Result<u32, BridgeError> {
+        match &self.xwm {
+            Some(xwm) => xwm.id_map.to_wire(internal_id),
+            None => Ok(internal_id),
+        }
+    }
+
+    fn alloc_wire_id(&mut self, internal_id: u32) -> Result<u32, BridgeError> {
+        match &mut self.xwm {
+            Some(xwm) => xwm.id_map.alloc(internal_id),
+            None => Ok(internal_id),
+        }
+    }
+
+    fn to_internal_id(&self, wire_id: u32) -> Result<u32, BridgeError> {
+        match &self.xwm {
+            Some(xwm) => xwm.id_map.to_internal(wire_id),
+            None => Ok(wire_id),
+        }
+    }
+
+    fn translate_to_wire(
+        &mut self,
+        object_id: u32,
+        opcode: u16,
+        payload: Vec<u8>,
+    ) -> Result<(u32, Vec<u8>), BridgeError> {
+        let Some(xwm) = self.xwm.as_mut() else {
+            return Ok((object_id, payload));
+        };
+        xwm.translate_request(&self.objects, object_id, opcode, payload)
+    }
+
     fn enqueue_wl_to_host(
         &mut self,
         object_id: u32,
         opcode: u16,
         payload: Vec<u8>,
     ) -> Result<(), BridgeError> {
+        let (wire_object_id, wire_payload) = self.translate_to_wire(object_id, opcode, payload)?;
+        self.enqueue_translated_wl_to_host(wire_object_id, opcode, wire_payload)
+    }
+
+    fn enqueue_translated_wl_to_host(
+        &mut self,
+        wire_object_id: u32,
+        opcode: u16,
+        wire_payload: Vec<u8>,
+    ) -> Result<(), BridgeError> {
         self.host_writer
             .enqueue(&GuestToHost::WlMessage {
-                object_id,
+                object_id: wire_object_id,
                 opcode,
-                payload,
+                payload: wire_payload,
             })
             .map_err(BridgeError::Vsock)
     }
@@ -1114,13 +1883,14 @@ impl Bridge {
                 size,
                 bytes,
             } => {
+                let internal_id = self.to_internal_id(keyboard_id)?;
                 let memfd = create_sealed_memfd(c"ivm-keymap", &bytes)?;
                 let mut aw = ArgWriter::new();
                 aw.write_u32(format);
                 aw.write_u32(size);
                 self.client_writer
                     .enqueue(WireMessage {
-                        object_id: keyboard_id,
+                        object_id: internal_id,
                         opcode: WL_KEYBOARD_EVENT_KEYMAP,
                         payload: aw.into_bytes(),
                         fds: vec![memfd],
@@ -1132,12 +1902,13 @@ impl Bridge {
                 size,
                 bytes,
             } => {
+                let internal_id = self.to_internal_id(feedback_id)?;
                 let memfd = create_sealed_memfd(c"ivm-dmabuf-fmt", &bytes)?;
                 let mut aw = ArgWriter::new();
                 aw.write_u32(size);
                 self.client_writer
                     .enqueue(WireMessage {
-                        object_id: feedback_id,
+                        object_id: internal_id,
                         opcode: DMABUF_FEEDBACK_EVENT_FORMAT_TABLE,
                         payload: aw.into_bytes(),
                         fds: vec![memfd],
@@ -1154,39 +1925,52 @@ impl Bridge {
 
     fn handle_host_wl_message(
         &mut self,
-        object_id: u32,
+        wire_object_id: u32,
         opcode: u16,
         mut payload: Vec<u8>,
     ) -> Result<(), BridgeError> {
-        if self.xwm.is_some() && object_id >= SYNTHETIC_ID_BASE {
+        let object_id = self.to_internal_id(wire_object_id)?;
+        if self.xwm.is_some()
+            && (SYNTHETIC_ID_BASE..SERVER_ID_START).contains(&object_id)
+        {
             return self.handle_synthetic_event(object_id, opcode, &payload);
         }
 
-        let maybe_iface = self.objects.get(&object_id).copied();
+        let maybe_iface = self.objects.get(&object_id).map(|entry| entry.interface);
         if let Some(interface) = maybe_iface {
             let inspected = inspect_message(interface, Direction::Event, opcode, &payload)
                 .map_err(BridgeError::Schema)?;
+            if let Some(xwm) = &self.xwm {
+                let allow_unmapped =
+                    interface == Interface::WlDisplay && opcode == WL_DISPLAY_EVENT_ERROR;
+                payload = rewrite_payload_to_internal(
+                    inspected.spec,
+                    payload,
+                    &xwm.id_map,
+                    allow_unmapped,
+                )?;
+            }
             for &(new_id, new_iface) in &inspected.new_objects {
-                if let Some(old_iface) = self.objects.insert(new_id, new_iface) {
+                if let Some(old_entry) = self.objects.insert(
+                    new_id,
+                    ObjectEntry {
+                        interface: new_iface,
+                        client_destroyed: false,
+                    },
+                ) {
                     vm_log::log!(
-                        "host event reused Wayland object ID {new_id} (was {old_iface}, now {new_iface})"
+                        "host event reused Wayland object ID {new_id} (was {}, now {new_iface})",
+                        old_entry.interface
                     );
                 }
             }
 
             match (interface, opcode) {
                 (Interface::WlDisplay, WL_DISPLAY_EVENT_DELETE_ID) => {
-                    let mut ar = ArgReader::new(&payload);
-                    let deleted_id = ar.read_u32().map_err(BridgeError::Wire)?;
-                    let removed = self.objects.remove(&deleted_id);
-                    if self.xwm.is_some() && deleted_id >= SYNTHETIC_ID_BASE {
-                        // Never expose synthetic XWM object deletions to Xwayland.
-                        debug_assert!(removed.is_some() || !self.objects.contains_key(&deleted_id));
+                    let Some(rewritten) = self.handle_host_delete_id(payload)? else {
                         return Ok(());
-                    }
-                    if removed.is_none() {
-                        vm_log::log!("wl_display.delete_id for untracked object {deleted_id}");
-                    }
+                    };
+                    payload = rewritten;
                 }
                 (Interface::WlRegistry, WL_REGISTRY_EVENT_GLOBAL) => {
                     if self.xwm.is_some() {
@@ -1240,6 +2024,37 @@ impl Bridge {
             .map_err(BridgeError::Wire)
     }
 
+    fn handle_host_delete_id(&mut self, payload: Vec<u8>) -> Result<Option<Vec<u8>>, BridgeError> {
+        let mut ar = ArgReader::new(&payload);
+        let wire_deleted_id = ar.read_u32().map_err(BridgeError::Wire)?;
+        ar.finish().map_err(BridgeError::Wire)?;
+        let deleted_id = if let Some(xwm) = self.xwm.as_mut() {
+            let Some(internal_id) = xwm.id_map.free_wire(wire_deleted_id) else {
+                vm_log::log!("wl_display.delete_id for untracked wire object {wire_deleted_id}");
+                return Ok(None);
+            };
+            internal_id
+        } else {
+            wire_deleted_id
+        };
+        let removed = self.objects.remove(&deleted_id);
+        if self.xwm.is_some() && deleted_id >= SYNTHETIC_ID_BASE {
+            // Never expose synthetic XWM object deletions to Xwayland.
+            debug_assert!(removed.is_some() || !self.objects.contains_key(&deleted_id));
+            return Ok(None);
+        }
+        if removed.is_none() {
+            vm_log::log!("wl_display.delete_id for untracked object {deleted_id}");
+        }
+        if self.xwm.is_some() {
+            let mut aw = ArgWriter::new();
+            aw.write_u32(deleted_id);
+            Ok(Some(aw.into_bytes()))
+        } else {
+            Ok(Some(payload))
+        }
+    }
+
     fn intercept_xwm_registry_global(
         &mut self,
         registry_id: u32,
@@ -1251,43 +2066,49 @@ impl Bridge {
         let version = ar.read_u32().map_err(BridgeError::Wire)?;
         ar.finish().map_err(BridgeError::Wire)?;
 
+        let (bind_xdg, bind_subcomp) = match self.xwm.as_ref() {
+            Some(xwm) => (
+                iface_name == "xdg_wm_base" && !xwm.xdg_wm_base_bound,
+                iface_name == "wl_subcompositor" && !xwm.subcompositor_bound,
+            ),
+            None => (false, false),
+        };
+
         let mut bound_xdg_now = false;
-        if let Some(xwm) = self.xwm.as_mut() {
-            if iface_name == "xdg_wm_base" && !xwm.xdg_wm_base_bound {
-                let bind_version = version.clamp(1, 7);
-                let mut aw = ArgWriter::new();
-                aw.write_u32(name);
-                aw.write_new_id_untyped("xdg_wm_base", bind_version, SYNTHETIC_XDG_WM_BASE_ID)
-                    .map_err(BridgeError::Wire)?;
-                self.host_writer
-                    .enqueue(&GuestToHost::WlMessage {
-                        object_id: registry_id,
-                        opcode: WL_REGISTRY_REQ_BIND,
-                        payload: aw.into_bytes(),
-                    })
-                    .map_err(BridgeError::Vsock)?;
-                let prev = self
-                    .objects
-                    .insert(SYNTHETIC_XDG_WM_BASE_ID, Interface::XdgWmBase);
-                debug_assert!(prev.is_none());
+        if bind_xdg {
+            let bind_version = version.clamp(1, 7);
+            let mut aw = ArgWriter::new();
+            aw.write_u32(name);
+            aw.write_new_id_untyped("xdg_wm_base", bind_version, SYNTHETIC_XDG_WM_BASE_ID)
+                .map_err(BridgeError::Wire)?;
+            self.enqueue_wl_to_host(registry_id, WL_REGISTRY_REQ_BIND, aw.into_bytes())?;
+            let prev = self.objects.insert(
+                SYNTHETIC_XDG_WM_BASE_ID,
+                ObjectEntry {
+                    interface: Interface::XdgWmBase,
+                    client_destroyed: false,
+                },
+            );
+            debug_assert!(prev.is_none());
+            if let Some(xwm) = self.xwm.as_mut() {
                 xwm.xdg_wm_base_bound = true;
-                bound_xdg_now = true;
-            } else if iface_name == "wl_subcompositor" && !xwm.subcompositor_bound {
-                let mut aw = ArgWriter::new();
-                aw.write_u32(name);
-                aw.write_new_id_untyped("wl_subcompositor", 1, SYNTHETIC_SUBCOMPOSITOR_ID)
-                    .map_err(BridgeError::Wire)?;
-                self.host_writer
-                    .enqueue(&GuestToHost::WlMessage {
-                        object_id: registry_id,
-                        opcode: WL_REGISTRY_REQ_BIND,
-                        payload: aw.into_bytes(),
-                    })
-                    .map_err(BridgeError::Vsock)?;
-                let prev = self
-                    .objects
-                    .insert(SYNTHETIC_SUBCOMPOSITOR_ID, Interface::WlSubcompositor);
-                debug_assert!(prev.is_none());
+            }
+            bound_xdg_now = true;
+        } else if bind_subcomp {
+            let mut aw = ArgWriter::new();
+            aw.write_u32(name);
+            aw.write_new_id_untyped("wl_subcompositor", 1, SYNTHETIC_SUBCOMPOSITOR_ID)
+                .map_err(BridgeError::Wire)?;
+            self.enqueue_wl_to_host(registry_id, WL_REGISTRY_REQ_BIND, aw.into_bytes())?;
+            let prev = self.objects.insert(
+                SYNTHETIC_SUBCOMPOSITOR_ID,
+                ObjectEntry {
+                    interface: Interface::WlSubcompositor,
+                    client_destroyed: false,
+                },
+            );
+            debug_assert!(prev.is_none());
+            if let Some(xwm) = self.xwm.as_mut() {
                 xwm.subcompositor_bound = true;
             }
         }
@@ -1316,7 +2137,7 @@ impl Bridge {
         opcode: u16,
         payload: &[u8],
     ) -> Result<(), BridgeError> {
-        let Some(interface) = self.objects.get(&object_id).copied() else {
+        let Some(interface) = self.objects.get(&object_id).map(|entry| entry.interface) else {
             return Ok(());
         };
         let inspected = inspect_message(interface, Direction::Event, opcode, payload)
@@ -1334,9 +2155,18 @@ impl Bridge {
             (Interface::XdgSurface, XDG_SURFACE_EVENT_CONFIGURE) => {
                 let mut ar = ArgReader::new(payload);
                 let serial = ar.read_u32().map_err(BridgeError::Wire)?;
+                ar.finish().map_err(BridgeError::Wire)?;
                 let mut aw = ArgWriter::new();
                 aw.write_u32(serial);
-                self.enqueue_wl_to_host(object_id, XDG_SURFACE_REQ_ACK_CONFIGURE, aw.into_bytes())
+                self.enqueue_wl_to_host(object_id, XDG_SURFACE_REQ_ACK_CONFIGURE, aw.into_bytes())?;
+                let wl_surface_id = self
+                    .xwm
+                    .as_ref()
+                    .and_then(|x| x.xdg_surface_to_wl.get(&object_id).copied());
+                if let Some(surface_id) = wl_surface_id {
+                    self.mark_surface_ready(surface_id)?;
+                }
+                Ok(())
             }
             (Interface::XdgToplevel, XDG_TOPLEVEL_EVENT_CONFIGURE) => {
                 let mut ar = ArgReader::new(payload);
@@ -1390,6 +2220,13 @@ impl Bridge {
                     override_redirect,
                 } => {
                     if override_redirect {
+                        if !self.is_live_surface(wl_surface_id) {
+                            vm_log::log!(
+                                "ignoring XWM override-redirect attach for unknown or destroyed wl_surface {wl_surface_id}"
+                            );
+                            continue;
+                        }
+                        self.mark_surface_ready(wl_surface_id)?;
                         continue;
                     }
                     let ready = self.xwm.as_ref().is_some_and(|x| x.xdg_wm_base_bound);
@@ -1418,7 +2255,7 @@ impl Bridge {
                         .xwm
                         .as_ref()
                         .and_then(|x| x.by_x11_window.get(&x11_window))
-                        .map(|w| w.xdg_toplevel_id);
+                        .map(|w| w.xdg_toplevel);
                     if let Some(xdg_toplevel_id) = toplevel_id {
                         if !title.is_empty() {
                             let mut aw = ArgWriter::new();
@@ -1442,22 +2279,12 @@ impl Bridge {
                 }
                 XwmToBridge::DestroySurface { x11_window } => {
                     let removed = self.xwm.as_mut().and_then(|x| {
-                        let win = x.by_x11_window.remove(&x11_window)?;
-                        let rev = x.toplevel_to_x11.remove(&win.xdg_toplevel_id);
-                        debug_assert_eq!(rev, Some(x11_window));
-                        Some(win)
+                        x.pending_attaches
+                            .retain(|item| item.x11_window != x11_window);
+                        x.remove_window_by_x11(x11_window)
                     });
                     if let Some(win) = removed {
-                        self.enqueue_wl_to_host(
-                            win.xdg_toplevel_id,
-                            XDG_TOPLEVEL_REQ_DESTROY,
-                            Vec::new(),
-                        )?;
-                        self.enqueue_wl_to_host(
-                            win.xdg_surface_id,
-                            XDG_SURFACE_REQ_DESTROY,
-                            Vec::new(),
-                        )?;
+                        self.destroy_synthetic_window(win)?;
                     }
                 }
             }
@@ -1472,10 +2299,16 @@ impl Bridge {
         title: &str,
         app_id: &str,
     ) -> Result<(), BridgeError> {
+        if !self.is_live_surface(wl_surface_id) {
+            vm_log::log!("ignoring XWM attach for unknown or destroyed wl_surface {wl_surface_id}");
+            return Ok(());
+        }
         let Some(xwm) = self.xwm.as_mut() else {
             return Ok(());
         };
-        if xwm.by_x11_window.contains_key(&x11_window) {
+        if xwm.by_x11_window.contains_key(&x11_window)
+            || xwm.wl_surface_to_x11.contains_key(&wl_surface_id)
+        {
             return Ok(());
         }
         let xdg_surface_id = xwm.alloc_id()?;
@@ -1484,19 +2317,34 @@ impl Bridge {
         let prev_win = xwm.by_x11_window.insert(
             x11_window,
             SyntheticWindow {
-                xdg_surface_id,
-                xdg_toplevel_id,
+                wl_surface: wl_surface_id,
+                xdg_surface: xdg_surface_id,
+                xdg_toplevel: xdg_toplevel_id,
             },
         );
         debug_assert!(prev_win.is_none());
         let prev_rev = xwm.toplevel_to_x11.insert(xdg_toplevel_id, x11_window);
         debug_assert!(prev_rev.is_none());
+        let prev_surf_rev = xwm.xdg_surface_to_wl.insert(xdg_surface_id, wl_surface_id);
+        debug_assert!(prev_surf_rev.is_none());
+        let prev_wl_rev = xwm.wl_surface_to_x11.insert(wl_surface_id, x11_window);
+        debug_assert!(prev_wl_rev.is_none());
 
-        let prev_surf = self.objects.insert(xdg_surface_id, Interface::XdgSurface);
+        let prev_surf = self.objects.insert(
+            xdg_surface_id,
+            ObjectEntry {
+                interface: Interface::XdgSurface,
+                client_destroyed: false,
+            },
+        );
         debug_assert!(prev_surf.is_none());
-        let prev_top = self
-            .objects
-            .insert(xdg_toplevel_id, Interface::XdgToplevel);
+        let prev_top = self.objects.insert(
+            xdg_toplevel_id,
+            ObjectEntry {
+                interface: Interface::XdgToplevel,
+                client_destroyed: false,
+            },
+        );
         debug_assert!(prev_top.is_none());
 
         // 1. xdg_wm_base.get_xdg_surface(xdg_surface_id, wl_surface_id)
@@ -1541,6 +2389,146 @@ impl Bridge {
         // 4. Commit wl_surface so the host compositor emits initial xdg_surface.configure.
         self.enqueue_wl_to_host(wl_surface_id, WL_SURFACE_REQ_COMMIT, Vec::new())
     }
+}
+
+fn unready_surface_xwm<'a>(
+    objects: &HashMap<u32, ObjectEntry>,
+    xwm: &'a mut Option<XwmState>,
+    surface_id: u32,
+) -> Option<&'a mut XwmState> {
+    let live = objects
+        .get(&surface_id)
+        .is_some_and(|entry| entry.interface == Interface::WlSurface && !entry.client_destroyed);
+    if !live {
+        return None;
+    }
+    xwm.as_mut()
+        .filter(|state| !state.ready_surfaces.contains(&surface_id))
+}
+
+fn set_insert<T: Eq + std::hash::Hash + Copy>(set: &mut HashSet<T>, value: T) {
+    if !set.insert(value) {
+        debug_assert!(set.contains(&value));
+    }
+}
+
+fn set_remove<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, value: &T) {
+    if set.remove(value) {
+        debug_assert!(!set.contains(value));
+    }
+}
+
+fn has_object_id_arg(msg_spec: &MessageSpec) -> bool {
+    msg_spec.args.iter().any(|arg| {
+        matches!(
+            arg,
+            ArgKind::Object { .. } | ArgKind::NewId(_) | ArgKind::NewIdUntyped
+        )
+    })
+}
+
+fn rewrite_payload_to_wire(
+    msg_spec: &MessageSpec,
+    payload: Vec<u8>,
+    id_map: &mut WireIdMap,
+) -> Result<Vec<u8>, BridgeError> {
+    if !has_object_id_arg(msg_spec) {
+        return Ok(payload);
+    }
+    let mut ar = ArgReader::new(&payload);
+    let mut aw = ArgWriter::new();
+    for &arg in msg_spec.args {
+        match arg {
+            ArgKind::Int | ArgKind::Uint | ArgKind::Fixed => {
+                aw.write_u32(ar.read_u32().map_err(BridgeError::Wire)?);
+            }
+            ArgKind::String { allow_null: true } => {
+                let s = ar.read_optional_string().map_err(BridgeError::Wire)?;
+                aw.write_optional_string(s).map_err(BridgeError::Wire)?;
+            }
+            ArgKind::String { allow_null: false } => {
+                let s = ar.read_string().map_err(BridgeError::Wire)?;
+                aw.write_string(s).map_err(BridgeError::Wire)?;
+            }
+            ArgKind::Object { .. } => {
+                let internal_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                aw.write_u32(id_map.to_wire(internal_id)?);
+            }
+            ArgKind::NewId(_) => {
+                let internal_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                aw.write_u32(id_map.alloc(internal_id)?);
+            }
+            ArgKind::NewIdUntyped => {
+                let (iface, version, internal_id) =
+                    ar.read_new_id_untyped().map_err(BridgeError::Wire)?;
+                let wire_id = id_map.alloc(internal_id)?;
+                aw.write_new_id_untyped(iface, version, wire_id)
+                    .map_err(BridgeError::Wire)?;
+            }
+            ArgKind::Array => {
+                let arr = ar.read_array().map_err(BridgeError::Wire)?;
+                aw.write_array(arr).map_err(BridgeError::Wire)?;
+            }
+            ArgKind::Fd => {}
+        }
+    }
+    ar.finish().map_err(BridgeError::Wire)?;
+    Ok(aw.into_bytes())
+}
+
+fn rewrite_payload_to_internal(
+    msg_spec: &MessageSpec,
+    payload: Vec<u8>,
+    id_map: &WireIdMap,
+    allow_unmapped_object: bool,
+) -> Result<Vec<u8>, BridgeError> {
+    if !has_object_id_arg(msg_spec) {
+        return Ok(payload);
+    }
+    let mut ar = ArgReader::new(&payload);
+    let mut aw = ArgWriter::new();
+    for &arg in msg_spec.args {
+        match arg {
+            ArgKind::Int | ArgKind::Uint | ArgKind::Fixed => {
+                aw.write_u32(ar.read_u32().map_err(BridgeError::Wire)?);
+            }
+            ArgKind::String { allow_null: true } => {
+                let s = ar.read_optional_string().map_err(BridgeError::Wire)?;
+                aw.write_optional_string(s).map_err(BridgeError::Wire)?;
+            }
+            ArgKind::String { allow_null: false } => {
+                let s = ar.read_string().map_err(BridgeError::Wire)?;
+                aw.write_string(s).map_err(BridgeError::Wire)?;
+            }
+            ArgKind::Object { .. } => {
+                let wire_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                let internal_id = if allow_unmapped_object {
+                    id_map.to_internal(wire_id).unwrap_or(WL_DISPLAY_ID)
+                } else {
+                    id_map.to_internal(wire_id)?
+                };
+                aw.write_u32(internal_id);
+            }
+            ArgKind::NewId(_) => {
+                let wire_id = ar.read_u32().map_err(BridgeError::Wire)?;
+                aw.write_u32(id_map.to_internal(wire_id)?);
+            }
+            ArgKind::NewIdUntyped => {
+                let (iface, version, wire_id) =
+                    ar.read_new_id_untyped().map_err(BridgeError::Wire)?;
+                let internal_id = id_map.to_internal(wire_id)?;
+                aw.write_new_id_untyped(iface, version, internal_id)
+                    .map_err(BridgeError::Wire)?;
+            }
+            ArgKind::Array => {
+                let arr = ar.read_array().map_err(BridgeError::Wire)?;
+                aw.write_array(arr).map_err(BridgeError::Wire)?;
+            }
+            ArgKind::Fd => {}
+        }
+    }
+    ar.finish().map_err(BridgeError::Wire)?;
+    Ok(aw.into_bytes())
 }
 
 fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -1617,15 +2605,25 @@ mod tests {
 
     use super::{
         Bridge, DMABUF_PARAMS_EVENT_FAILED, DMABUF_PARAMS_REQ_ADD, DMABUF_PARAMS_REQ_CREATE,
-        DMABUF_PARAMS_REQ_CREATE_IMMED, SYNTHETIC_XDG_WM_BASE_ID, WL_KEYBOARD_EVENT_KEYMAP,
+        DMABUF_PARAMS_REQ_CREATE_IMMED, SYNCOBJ_MANAGER_REQ_GET_SURFACE,
+        SYNCOBJ_MANAGER_REQ_IMPORT_TIMELINE, SYNCOBJ_SURFACE_REQ_SET_ACQUIRE_POINT,
+        WL_BUFFER_REQ_DESTROY, WL_CALLBACK_EVENT_DONE, WL_DISPLAY_EVENT_DELETE_ID,
+        WL_DISPLAY_EVENT_ERROR, WL_DISPLAY_ID, WL_KEYBOARD_EVENT_KEYMAP, WL_MAP_MAX_OBJECTS,
+        WL_REGION_REQ_DESTROY,
         WL_REGISTRY_EVENT_GLOBAL, WL_SHM_POOL_REQ_CREATE_BUFFER, WL_SHM_POOL_REQ_DESTROY,
-        WL_SHM_REQ_CREATE_POOL, WL_SURFACE_REQ_ATTACH, WL_SURFACE_REQ_COMMIT,
-        XDG_SURFACE_EVENT_CONFIGURE, XDG_SURFACE_REQ_ACK_CONFIGURE, XDG_SURFACE_REQ_GET_TOPLEVEL,
-        XDG_TOPLEVEL_EVENT_CLOSE, XDG_TOPLEVEL_EVENT_CONFIGURE, XDG_WM_BASE_EVENT_PING,
-        XDG_WM_BASE_REQ_GET_XDG_SURFACE, XDG_WM_BASE_REQ_PONG,
+        WL_SHM_REQ_CREATE_POOL, WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE, WL_SURFACE_REQ_ATTACH,
+        WL_SURFACE_REQ_COMMIT, WL_SURFACE_REQ_DESTROY, WL_SURFACE_REQ_FRAME,
+        WL_SURFACE_REQ_SET_OPAQUE_REGION, WP_PRESENTATION_REQ_FEEDBACK,
+        WP_VIEWPORTER_REQ_GET_VIEWPORT, WP_VIEWPORT_REQ_SET_DESTINATION,
+        XDG_SURFACE_EVENT_CONFIGURE, XDG_SURFACE_REQ_ACK_CONFIGURE, XDG_SURFACE_REQ_DESTROY,
+        XDG_SURFACE_REQ_GET_TOPLEVEL, XDG_TOPLEVEL_EVENT_CLOSE, XDG_TOPLEVEL_EVENT_CONFIGURE,
+        XDG_TOPLEVEL_REQ_DESTROY, XDG_WM_BASE_EVENT_PING, XDG_WM_BASE_REQ_GET_XDG_SURFACE,
+        XDG_WM_BASE_REQ_PONG,
     };
     use crate::ioctl::{DisplayExporter, ExportError};
     use crate::xwm::{xwm_channel_pair, BridgeToXwm, XwmBridgeHandle, XwmChannel, XwmToBridge};
+
+    const WL_SURFACE_REQ_DAMAGE: u16 = 2;
 
     #[derive(Debug, Default)]
     struct MockLog {
@@ -1752,11 +2750,8 @@ mod tests {
             host_sock.set_nonblocking(true)?;
 
             let log = Arc::new(Mutex::new(MockLog::default()));
-            let exporter: Option<Box<dyn DisplayExporter>> = if xwm_channel.is_some() {
-                None
-            } else {
-                Some(Box::new(MockExporter::new(rdev, Arc::clone(&log))))
-            };
+            let exporter: Option<Box<dyn DisplayExporter>> =
+                Some(Box::new(MockExporter::new(rdev, Arc::clone(&log))));
 
             let bridge_thread = thread::spawn(move || -> Result<(), String> {
                 let mut bridge = Bridge::new(
@@ -1835,7 +2830,30 @@ mod tests {
             }
         }
 
-        fn send_u32_req(&mut self, object_id: u32, opcode: u16, args: &[u32]) -> Result<(), Box<dyn Error>> {
+        fn recv_guest_wl(
+            &mut self,
+            expected_obj: u32,
+            expected_op: u16,
+        ) -> Result<Vec<u8>, Box<dyn Error>> {
+            match self.recv_guest()? {
+                GuestToHost::WlMessage {
+                    object_id,
+                    opcode,
+                    payload,
+                } if object_id == expected_obj && opcode == expected_op => Ok(payload),
+                other => Err(format!(
+                    "expected WlMessage({expected_obj}, {expected_op}), got {other:?}"
+                )
+                .into()),
+            }
+        }
+
+        fn send_u32_wl(
+            &mut self,
+            object_id: u32,
+            opcode: u16,
+            args: &[u32],
+        ) -> Result<(), Box<dyn Error>> {
             let mut aw = ArgWriter::new();
             for &val in args {
                 aw.write_u32(val);
@@ -1845,7 +2863,11 @@ mod tests {
                 opcode,
                 payload: aw.into_bytes(),
                 fds: Vec::new(),
-            })?;
+            })
+        }
+
+        fn send_u32_req(&mut self, object_id: u32, opcode: u16, args: &[u32]) -> Result<(), Box<dyn Error>> {
+            self.send_u32_wl(object_id, opcode, args)?;
             let fwd = self.recv_guest()?;
             assert!(matches!(
                 fwd,
@@ -2087,8 +3109,8 @@ mod tests {
         })?;
         assert_eq!(
             rig.recv_guest()?,
-            GuestToHost::ShmPoolWrite {
-                pool_id: 30,
+            GuestToHost::ShmBufferWrite {
+                buffer_id: 31,
                 offset: 8,
                 bytes: shm_pixels[8..24].to_vec(),
             }
@@ -2165,57 +3187,122 @@ mod tests {
         Ok(())
     }
 
-    fn setup_xwm_toplevel(
+    struct XwmSetupIds {
+        wm_base: u32,
+        surface: u32,
+        toplevel: u32,
+    }
+
+    fn advertise_xwm_global(
         rig: &mut TestRig,
-        xwm_handle: &XwmBridgeHandle,
-    ) -> Result<(u32, u32), Box<dyn Error>> {
-        rig.send_u32_req(1, 1, &[2])?;
+        name: u32,
+        iface: &str,
+        ver: u32,
+    ) -> Result<u32, Box<dyn Error>> {
         let mut gw = ArgWriter::new();
-        gw.write_u32(10);
-        gw.write_string("xdg_wm_base")?;
-        gw.write_u32(6);
+        gw.write_u32(name);
+        gw.write_string(iface)?;
+        gw.write_u32(ver);
         rig.send_host(&HostToGuest::WlMessage {
             object_id: 2,
             opcode: WL_REGISTRY_EVENT_GLOBAL,
             payload: gw.into_bytes(),
         })?;
-        let global_ev = rig.recv_wl(0)?;
-        assert_eq!(global_ev.opcode, WL_REGISTRY_EVENT_GLOBAL);
-
+        assert_eq!(rig.recv_wl(0)?.opcode, WL_REGISTRY_EVENT_GLOBAL);
         let GuestToHost::WlMessage {
             object_id: 2,
             opcode: 0,
             payload: bind_payload,
         } = rig.recv_guest()?
         else {
-            return Err("expected synthetic xdg_wm_base bind".into());
+            return Err(format!("expected synthetic {iface} bind").into());
         };
         let mut bar = ArgReader::new(&bind_payload);
-        assert_eq!(bar.read_u32()?, 10);
-        assert_eq!(
-            bar.read_new_id_untyped()?,
-            ("xdg_wm_base", 6, SYNTHETIC_XDG_WM_BASE_ID)
-        );
+        assert_eq!(bar.read_u32()?, name);
+        let (got_iface, got_ver, wire_id) = bar.read_new_id_untyped()?;
+        assert_eq!((got_iface, got_ver), (iface, ver));
+        assert!(wire_id < WL_MAP_MAX_OBJECTS);
         bar.finish()?;
+        Ok(wire_id)
+    }
 
-        assert!(xwm_handle.tx.send(XwmToBridge::AttachSurface {
-            x11_window: 0x500,
-            wl_surface_id: 42,
-            title: String::from("X11 App"),
-            app_id: String::from("XApp"),
-            override_redirect: false,
-        }));
+    fn bind_guest_global(
+        rig: &mut TestRig,
+        name: u32,
+        iface: &str,
+        ver: u32,
+        guest_id: u32,
+    ) -> Result<u32, Box<dyn Error>> {
+        let mut bw = ArgWriter::new();
+        bw.write_u32(name);
+        bw.write_new_id_untyped(iface, ver, guest_id)?;
+        rig.send_wl(WireMessage {
+            object_id: 2,
+            opcode: 0,
+            payload: bw.into_bytes(),
+            fds: Vec::new(),
+        })?;
+        let GuestToHost::WlMessage {
+            object_id: 2,
+            opcode: 0,
+            payload,
+        } = rig.recv_guest()?
+        else {
+            return Err(format!("expected {iface} bind").into());
+        };
+        let mut ar = ArgReader::new(&payload);
+        assert_eq!(ar.read_u32()?, name);
+        let (_, _, wire_id) = ar.read_new_id_untyped()?;
+        assert!(wire_id < WL_MAP_MAX_OBJECTS);
+        Ok(wire_id)
+    }
 
+    fn create_guest_surface(
+        rig: &mut TestRig,
+        guest_comp_id: u32,
+        wire_comp_id: u32,
+        guest_surface_id: u32,
+    ) -> Result<u32, Box<dyn Error>> {
+        let mut cs = ArgWriter::new();
+        cs.write_u32(guest_surface_id);
+        rig.send_wl(WireMessage {
+            object_id: guest_comp_id,
+            opcode: 0,
+            payload: cs.into_bytes(),
+            fds: Vec::new(),
+        })?;
+        let GuestToHost::WlMessage {
+            object_id: got_comp,
+            opcode: 0,
+            payload,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected wl_compositor.create_surface".into());
+        };
+        assert_eq!(got_comp, wire_comp_id);
+        let wire_id = ArgReader::new(&payload).read_u32()?;
+        assert!(wire_id < WL_MAP_MAX_OBJECTS);
+        Ok(wire_id)
+    }
+
+    fn expect_synthetic_toplevel_create(
+        rig: &mut TestRig,
+        wire_wm_base: u32,
+        wire_wl_surface: u32,
+        expected_xdg_surface: u32,
+        expected_xdg_toplevel: u32,
+    ) -> Result<(u32, u32), Box<dyn Error>> {
         let xdg_surface_id = match rig.recv_guest()? {
             GuestToHost::WlMessage {
                 object_id,
                 opcode: XDG_WM_BASE_REQ_GET_XDG_SURFACE,
                 payload,
             } => {
-                assert_eq!(object_id, SYNTHETIC_XDG_WM_BASE_ID);
+                assert_eq!(object_id, wire_wm_base);
                 let mut r = ArgReader::new(&payload);
                 let sid = r.read_u32()?;
-                assert_eq!(r.read_u32()?, 42);
+                assert_eq!(r.read_u32()?, wire_wl_surface);
+                assert_eq!(sid, expected_xdg_surface);
                 sid
             }
             other => return Err(format!("expected get_xdg_surface, got {other:?}").into()),
@@ -2227,67 +3314,106 @@ mod tests {
                 payload,
             } => {
                 assert_eq!(object_id, xdg_surface_id);
-                ArgReader::new(&payload).read_u32()?
+                let tid = ArgReader::new(&payload).read_u32()?;
+                assert_eq!(tid, expected_xdg_toplevel);
+                tid
             }
             other => return Err(format!("expected get_toplevel, got {other:?}").into()),
         };
-        assert!(matches!(rig.recv_guest()?, GuestToHost::WlMessage { opcode: 2, .. }));
-        assert!(matches!(rig.recv_guest()?, GuestToHost::WlMessage { opcode: 3, .. }));
         assert!(matches!(
             rig.recv_guest()?,
-            GuestToHost::WlMessage {
-                object_id: 42,
-                opcode: WL_SURFACE_REQ_COMMIT,
-                ..
-            }
+            GuestToHost::WlMessage { object_id, opcode: 2, .. } if object_id == xdg_toplevel_id
         ));
+        assert!(matches!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage { object_id, opcode: 3, .. } if object_id == xdg_toplevel_id
+        ));
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_wl_surface,
+                opcode: WL_SURFACE_REQ_COMMIT,
+                payload: Vec::new(),
+            }
+        );
         Ok((xdg_surface_id, xdg_toplevel_id))
+    }
+
+    fn setup_xwm_toplevel(
+        rig: &mut TestRig,
+        xwm_handle: &XwmBridgeHandle,
+    ) -> Result<XwmSetupIds, Box<dyn Error>> {
+        rig.send_u32_req(1, 1, &[2])?;
+        let wm_base_id = advertise_xwm_global(rig, 10, "xdg_wm_base", 6)?;
+        assert_eq!(wm_base_id, 3);
+        let wire_comp = bind_guest_global(rig, 1, "wl_compositor", 5, 3)?;
+        assert_eq!(wire_comp, 4);
+        let wire_wl_surface = create_guest_surface(rig, 3, wire_comp, 4)?;
+        assert_eq!(wire_wl_surface, 5);
+
+        assert!(xwm_handle.tx.send(XwmToBridge::AttachSurface {
+            x11_window: 0x500,
+            wl_surface_id: 4,
+            title: String::from("X11 App"),
+            app_id: String::from("XApp"),
+            override_redirect: false,
+        }));
+        let (surface_id, toplevel_id) =
+            expect_synthetic_toplevel_create(rig, wm_base_id, wire_wl_surface, 6, 7)?;
+        Ok(XwmSetupIds {
+            wm_base: wm_base_id,
+            surface: surface_id,
+            toplevel: toplevel_id,
+        })
+    }
+
+    fn ping_pong_barrier(rig: &mut TestRig, wm_base_id: u32, serial: u32) -> Result<(), Box<dyn Error>> {
+        rig.send_host(&HostToGuest::WlMessage {
+            object_id: wm_base_id,
+            opcode: XDG_WM_BASE_EVENT_PING,
+            payload: serial.to_ne_bytes().to_vec(),
+        })?;
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wm_base_id,
+                opcode: XDG_WM_BASE_REQ_PONG,
+                payload: serial.to_ne_bytes().to_vec(),
+            }
+        );
+        Ok(())
     }
 
     #[test]
     fn xwm_synthetic_xdg_toplevel_and_event_interception() -> Result<(), Box<dyn Error>> {
         let (xwm_ch, xwm_handle) = xwm_channel_pair()?;
         let mut rig = TestRig::start(None, Some(xwm_ch))?;
-        let (xdg_surface_id, xdg_toplevel_id) = setup_xwm_toplevel(&mut rig, &xwm_handle)?;
-
-        rig.send_host(&HostToGuest::WlMessage {
-            object_id: SYNTHETIC_XDG_WM_BASE_ID,
-            opcode: XDG_WM_BASE_EVENT_PING,
-            payload: 777u32.to_ne_bytes().to_vec(),
-        })?;
-        assert_eq!(
-            rig.recv_guest()?,
-            GuestToHost::WlMessage {
-                object_id: SYNTHETIC_XDG_WM_BASE_ID,
-                opcode: XDG_WM_BASE_REQ_PONG,
-                payload: 777u32.to_ne_bytes().to_vec(),
-            }
-        );
+        let ids = setup_xwm_toplevel(&mut rig, &xwm_handle)?;
+        ping_pong_barrier(&mut rig, ids.wm_base, 777)?;
 
         let mut tc = ArgWriter::new();
         tc.write_i32(800);
         tc.write_i32(600);
         tc.write_array(&[])?;
         rig.send_host(&HostToGuest::WlMessage {
-            object_id: xdg_toplevel_id,
+            object_id: ids.toplevel,
             opcode: XDG_TOPLEVEL_EVENT_CONFIGURE,
             payload: tc.into_bytes(),
         })?;
         rig.send_host(&HostToGuest::WlMessage {
-            object_id: xdg_surface_id,
+            object_id: ids.surface,
             opcode: XDG_SURFACE_EVENT_CONFIGURE,
             payload: 888u32.to_ne_bytes().to_vec(),
         })?;
         rig.send_host(&HostToGuest::WlMessage {
-            object_id: xdg_toplevel_id,
+            object_id: ids.toplevel,
             opcode: XDG_TOPLEVEL_EVENT_CLOSE,
             payload: Vec::new(),
         })?;
-
         assert_eq!(
             rig.recv_guest()?,
             GuestToHost::WlMessage {
-                object_id: xdg_surface_id,
+                object_id: ids.surface,
                 opcode: XDG_SURFACE_REQ_ACK_CONFIGURE,
                 payload: 888u32.to_ne_bytes().to_vec(),
             }
@@ -2295,8 +3421,7 @@ mod tests {
 
         let mut received_from_bridge = Vec::new();
         for _ in 0..50 {
-            let (msgs, _) = xwm_handle.rx.drain();
-            received_from_bridge.extend(msgs);
+            received_from_bridge.extend(xwm_handle.rx.drain().0);
             if received_from_bridge.len() >= 2 {
                 break;
             }
@@ -2313,10 +3438,699 @@ mod tests {
                 BridgeToXwm::Close { x11_window: 0x500 },
             ]
         );
+
+        // Destroy synthetic window, recycle its wire IDs (6, 7), and verify lowest ID (6) is reused.
+        assert!(xwm_handle.tx.send(XwmToBridge::DestroySurface {
+            x11_window: 0x500,
+        }));
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: ids.toplevel,
+                opcode: XDG_TOPLEVEL_REQ_DESTROY,
+                payload: Vec::new(),
+            }
+        );
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: ids.surface,
+                opcode: XDG_SURFACE_REQ_DESTROY,
+                payload: Vec::new(),
+            }
+        );
+        for deleted_wire_id in [ids.toplevel, ids.surface] {
+            rig.send_host(&HostToGuest::WlMessage {
+                object_id: 1,
+                opcode: WL_DISPLAY_EVENT_DELETE_ID,
+                payload: deleted_wire_id.to_ne_bytes().to_vec(),
+            })?;
+        }
+        ping_pong_barrier(&mut rig, ids.wm_base, 778)?;
+
+        let reused_wire_id = create_guest_surface(&mut rig, 3, 4, 5)?;
+        assert_eq!(reused_wire_id, ids.surface);
         assert_eq!(
             rig.client_rx.read_from(rig.client_sock.as_fd())?,
             ReadStatus::WouldBlock
         );
         rig.finish()
+    }
+
+    fn create_guest_shm_buffer(
+        rig: &mut TestRig,
+        guest_shm: u32,
+        wire_shm: u32,
+        guest_pool: u32,
+        guest_buf: u32,
+    ) -> Result<(u32, u32), Box<dyn Error>> {
+        let shm_fd = make_memfd_with_bytes(&[0xAA; 16])?;
+        let mut cp = ArgWriter::new();
+        cp.write_u32(guest_pool);
+        cp.write_i32(16);
+        rig.send_wl(WireMessage {
+            object_id: guest_shm,
+            opcode: WL_SHM_REQ_CREATE_POOL,
+            payload: cp.into_bytes(),
+            fds: vec![shm_fd],
+        })?;
+        let GuestToHost::ShmCreatePool {
+            shm_id,
+            pool_id: wire_pool_id,
+            size: 16,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected ShmCreatePool".into());
+        };
+        assert_eq!(shm_id, wire_shm);
+
+        let mut cb = ArgWriter::new();
+        cb.write_u32(guest_buf);
+        cb.write_i32(0);
+        cb.write_i32(2);
+        cb.write_i32(2);
+        cb.write_i32(8);
+        cb.write_u32(0);
+        rig.send_wl(WireMessage {
+            object_id: guest_pool,
+            opcode: WL_SHM_POOL_REQ_CREATE_BUFFER,
+            payload: cb.into_bytes(),
+            fds: Vec::new(),
+        })?;
+        let GuestToHost::WlMessage {
+            object_id,
+            opcode: WL_SHM_POOL_REQ_CREATE_BUFFER,
+            payload,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected create_buffer".into());
+        };
+        assert_eq!(object_id, wire_pool_id);
+        Ok((wire_pool_id, ArgReader::new(&payload).read_u32()?))
+    }
+
+    #[test]
+    fn xwm_defers_premature_surface_attach_damage_and_commit_until_ack_configure(
+    ) -> Result<(), Box<dyn Error>> {
+        let (xwm_ch, xwm_handle) = xwm_channel_pair()?;
+        let mut rig = TestRig::start(None, Some(xwm_ch))?;
+
+        rig.send_u32_req(1, 1, &[2])?;
+        let wire_wm_base = advertise_xwm_global(&mut rig, 10, "xdg_wm_base", 6)?;
+        let wire_comp = bind_guest_global(&mut rig, 1, "wl_compositor", 5, 3)?;
+        let wire_shm = bind_guest_global(&mut rig, 2, "wl_shm", 1, 4)?;
+        let wire_surface = create_guest_surface(&mut rig, 3, wire_comp, 5)?;
+        let (wire_pool, wire_buffer) = create_guest_shm_buffer(&mut rig, 4, wire_shm, 6, 7)?;
+        assert_eq!(
+            (wire_wm_base, wire_surface, wire_pool, wire_buffer),
+            (3, 6, 7, 8)
+        );
+
+        // Premature attach + damage + commit before AttachSurface.
+        let mut att = ArgWriter::new();
+        att.write_u32(7);
+        att.write_i32(0);
+        att.write_i32(0);
+        rig.send_wl(WireMessage {
+            object_id: 5,
+            opcode: WL_SURFACE_REQ_ATTACH,
+            payload: att.into_bytes(),
+            fds: Vec::new(),
+        })?;
+        let mut dmg = ArgWriter::new();
+        for v in [0, 0, 2, 2] {
+            dmg.write_i32(v);
+        }
+        rig.send_wl(WireMessage {
+            object_id: 5,
+            opcode: WL_SURFACE_REQ_DAMAGE,
+            payload: dmg.into_bytes(),
+            fds: Vec::new(),
+        })?;
+        rig.send_wl(WireMessage {
+            object_id: 5,
+            opcode: WL_SURFACE_REQ_COMMIT,
+            payload: Vec::new(),
+            fds: Vec::new(),
+        })?;
+
+        // AttachSurface emits xdg setup + bufferless commit; attach/damage/shm/commit remain held.
+        assert!(xwm_handle.tx.send(XwmToBridge::AttachSurface {
+            x11_window: 0x600,
+            wl_surface_id: 5,
+            title: String::from("Deferred"),
+            app_id: String::from("DefApp"),
+            override_redirect: false,
+        }));
+        let (wire_xdg_surface, _) =
+            expect_synthetic_toplevel_create(&mut rig, wire_wm_base, wire_surface, 9, 10)?;
+
+        // Host xdg_surface.configure -> ack_configure, then deferred attach, damage, shm write, commit!
+        rig.send_host(&HostToGuest::WlMessage {
+            object_id: wire_xdg_surface,
+            opcode: XDG_SURFACE_EVENT_CONFIGURE,
+            payload: 999u32.to_ne_bytes().to_vec(),
+        })?;
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_xdg_surface,
+                opcode: XDG_SURFACE_REQ_ACK_CONFIGURE,
+                payload: 999u32.to_ne_bytes().to_vec(),
+            }
+        );
+        let GuestToHost::WlMessage {
+            object_id: att_obj,
+            opcode: WL_SURFACE_REQ_ATTACH,
+            payload: att_wire,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected deferred wl_surface.attach after ack_configure".into());
+        };
+        assert_eq!(att_obj, wire_surface);
+        assert_eq!(ArgReader::new(&att_wire).read_u32()?, wire_buffer);
+        assert!(matches!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage { object_id, opcode: WL_SURFACE_REQ_DAMAGE, .. }
+                if object_id == wire_surface
+        ));
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::ShmBufferWrite {
+                buffer_id: wire_buffer,
+                offset: 0,
+                bytes: vec![0xAA; 16],
+            }
+        );
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_surface,
+                opcode: WL_SURFACE_REQ_COMMIT,
+                payload: Vec::new(),
+            }
+        );
+        rig.finish()
+    }
+
+    #[test]
+    fn xwm_flushes_deferred_surface_commit_on_subsurface_attach() -> Result<(), Box<dyn Error>> {
+        let (xwm_ch, _xwm_handle) = xwm_channel_pair()?;
+        let mut rig = TestRig::start(None, Some(xwm_ch))?;
+
+        rig.send_u32_req(1, 1, &[2])?;
+        let wire_comp = bind_guest_global(&mut rig, 1, "wl_compositor", 5, 3)?;
+        let wire_subcomp = bind_guest_global(&mut rig, 2, "wl_subcompositor", 1, 4)?;
+        let wire_parent = create_guest_surface(&mut rig, 3, wire_comp, 5)?;
+        let wire_child = create_guest_surface(&mut rig, 3, wire_comp, 6)?;
+
+        rig.send_wl(WireMessage {
+            object_id: 6,
+            opcode: WL_SURFACE_REQ_COMMIT,
+            payload: Vec::new(),
+            fds: Vec::new(),
+        })?;
+        let mut gsub = ArgWriter::new();
+        for id in [7u32, 6, 5] {
+            gsub.write_u32(id);
+        }
+        rig.send_wl(WireMessage {
+            object_id: 4,
+            opcode: WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE,
+            payload: gsub.into_bytes(),
+            fds: Vec::new(),
+        })?;
+        let GuestToHost::WlMessage {
+            object_id,
+            opcode: WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE,
+            payload: gsub_wire,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected get_subsurface".into());
+        };
+        assert_eq!(object_id, wire_subcomp);
+        let mut gar = ArgReader::new(&gsub_wire);
+        let wire_sub = gar.read_u32()?;
+        assert!(wire_sub < WL_MAP_MAX_OBJECTS);
+        assert_eq!(gar.read_u32()?, wire_child);
+        assert_eq!(gar.read_u32()?, wire_parent);
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_child,
+                opcode: WL_SURFACE_REQ_COMMIT,
+                payload: Vec::new(),
+            }
+        );
+        rig.finish()
+    }
+
+    struct SyncobjViewportSetup {
+        wire_wm_base: u32,
+        wire_presentation: u32,
+        wire_surface: u32,
+        wire_syncobj_surf: u32,
+        wire_timeline: u32,
+        tl_token: DisplayToken,
+        wire_viewport: u32,
+    }
+
+    fn setup_xwm_syncobj_and_viewport(
+        rig: &mut TestRig,
+    ) -> Result<SyncobjViewportSetup, Box<dyn Error>> {
+        rig.send_u32_req(1, 1, &[2])?;
+        let wire_wm_base = advertise_xwm_global(rig, 10, "xdg_wm_base", 6)?;
+        let wire_comp = bind_guest_global(rig, 1, "wl_compositor", 5, 3)?;
+        let wire_syncobj_mgr =
+            bind_guest_global(rig, 2, "wp_linux_drm_syncobj_manager_v1", 1, 4)?;
+        let wire_viewporter = bind_guest_global(rig, 3, "wp_viewporter", 1, 5)?;
+        let wire_presentation = bind_guest_global(rig, 4, "wp_presentation", 1, 6)?;
+        let wire_surface = create_guest_surface(rig, 3, wire_comp, 7)?;
+
+        rig.send_u32_wl(4, SYNCOBJ_MANAGER_REQ_GET_SURFACE, &[8, 7])?;
+        let GuestToHost::WlMessage {
+            object_id: got_mgr,
+            opcode: SYNCOBJ_MANAGER_REQ_GET_SURFACE,
+            payload: syncobj_payload,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected syncobj get_surface".into());
+        };
+        assert_eq!(got_mgr, wire_syncobj_mgr);
+        let wire_syncobj_surf = ArgReader::new(&syncobj_payload).read_u32()?;
+
+        let syncobj_fd = make_memfd_with_bytes(&[1, 2, 3, 4])?;
+        let mut imp = ArgWriter::new();
+        imp.write_u32(9);
+        rig.send_wl(WireMessage {
+            object_id: 4,
+            opcode: SYNCOBJ_MANAGER_REQ_IMPORT_TIMELINE,
+            payload: imp.into_bytes(),
+            fds: vec![syncobj_fd],
+        })?;
+        let (wire_timeline, tl_token) = match rig.recv_guest()? {
+            GuestToHost::SyncobjImportTimeline {
+                manager_id,
+                timeline_id,
+                token,
+            } => {
+                assert_eq!(manager_id, wire_syncobj_mgr);
+                (timeline_id, token)
+            }
+            other => return Err(format!("expected SyncobjImportTimeline, got {other:?}").into()),
+        };
+
+        rig.send_u32_wl(5, WP_VIEWPORTER_REQ_GET_VIEWPORT, &[10, 7])?;
+        let GuestToHost::WlMessage {
+            object_id: got_vp_mgr,
+            opcode: WP_VIEWPORTER_REQ_GET_VIEWPORT,
+            payload: viewport_payload,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected get_viewport".into());
+        };
+        assert_eq!(got_vp_mgr, wire_viewporter);
+        let wire_viewport = ArgReader::new(&viewport_payload).read_u32()?;
+
+        Ok(SyncobjViewportSetup {
+            wire_wm_base,
+            wire_presentation,
+            wire_surface,
+            wire_syncobj_surf,
+            wire_timeline,
+            tl_token,
+            wire_viewport,
+        })
+    }
+
+    #[test]
+    fn xwm_defers_syncobj_acquire_viewport_frame_and_presentation_until_ready(
+    ) -> Result<(), Box<dyn Error>> {
+        let (xwm_ch, xwm_handle) = xwm_channel_pair()?;
+        let mut rig = TestRig::start(None, Some(xwm_ch))?;
+        let setup = setup_xwm_syncobj_and_viewport(&mut rig)?;
+
+        // Send premature set_acquire_point, set_destination, frame(11), feedback(12), commit.
+        rig.send_u32_wl(8, SYNCOBJ_SURFACE_REQ_SET_ACQUIRE_POINT, &[9, 0, 42])?;
+        rig.send_u32_wl(10, WP_VIEWPORT_REQ_SET_DESTINATION, &[640, 480])?;
+        rig.send_u32_wl(7, WL_SURFACE_REQ_FRAME, &[11])?;
+        rig.send_u32_wl(6, WP_PRESENTATION_REQ_FEEDBACK, &[7, 12])?;
+        rig.send_u32_wl(7, WL_SURFACE_REQ_COMMIT, &[])?;
+
+        // AttachSurface must emit synthetic xdg creation + bufferless commit with monotonic IDs,
+        // and NONE of the deferred surface state or acquire signals may have fired yet.
+        assert!(xwm_handle.tx.send(XwmToBridge::AttachSurface {
+            x11_window: 0x700,
+            wl_surface_id: 7,
+            title: String::from("SyncApp"),
+            app_id: String::from("Sync"),
+            override_redirect: false,
+        }));
+        let (wire_xdg_surface, wire_xdg_toplevel) = expect_synthetic_toplevel_create(
+            &mut rig,
+            setup.wire_wm_base,
+            setup.wire_surface,
+            12,
+            13,
+        )?;
+        {
+            let log = rig.log.lock().map_err(|_| "mutex poisoned")?;
+            assert_eq!(log.acquire_signals, Vec::new());
+        }
+
+        // Configure makes the surface ready -> ack_configure, then all deferred ops in order.
+        rig.send_host(&HostToGuest::WlMessage {
+            object_id: wire_xdg_surface,
+            opcode: XDG_SURFACE_EVENT_CONFIGURE,
+            payload: 123u32.to_ne_bytes().to_vec(),
+        })?;
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_xdg_surface,
+                opcode: XDG_SURFACE_REQ_ACK_CONFIGURE,
+                payload: 123u32.to_ne_bytes().to_vec(),
+            }
+        );
+
+        let acq_wire =
+            rig.recv_guest_wl(setup.wire_syncobj_surf, SYNCOBJ_SURFACE_REQ_SET_ACQUIRE_POINT)?;
+        let mut aar = ArgReader::new(&acq_wire);
+        assert_eq!(
+            (aar.read_u32()?, aar.read_u32()?, aar.read_u32()?),
+            (setup.wire_timeline, 0, 42)
+        );
+        let dst_wire =
+            rig.recv_guest_wl(setup.wire_viewport, WP_VIEWPORT_REQ_SET_DESTINATION)?;
+        let mut dar = ArgReader::new(&dst_wire);
+        assert_eq!((dar.read_i32()?, dar.read_i32()?), (640, 480));
+
+        let frame_wire = rig.recv_guest_wl(setup.wire_surface, WL_SURFACE_REQ_FRAME)?;
+        let wire_frame_cb = ArgReader::new(&frame_wire).read_u32()?;
+        assert_eq!(wire_frame_cb, wire_xdg_toplevel + 1);
+
+        let pres_wire =
+            rig.recv_guest_wl(setup.wire_presentation, WP_PRESENTATION_REQ_FEEDBACK)?;
+        let mut par = ArgReader::new(&pres_wire);
+        assert_eq!(par.read_u32()?, setup.wire_surface);
+        assert_eq!(par.read_u32()?, wire_frame_cb + 1);
+
+        assert_eq!(
+            rig.recv_guest_wl(setup.wire_surface, WL_SURFACE_REQ_COMMIT)?,
+            Vec::<u8>::new()
+        );
+        {
+            let log = rig.log.lock().map_err(|_| "mutex poisoned")?;
+            assert_eq!(log.acquire_signals, vec![(setup.tl_token, 42)]);
+        }
+
+        // Verify host wl_callback.done on wire_frame_cb translates back to guest ID 11.
+        rig.send_host(&HostToGuest::WlMessage {
+            object_id: wire_frame_cb,
+            opcode: WL_CALLBACK_EVENT_DONE,
+            payload: 55u32.to_ne_bytes().to_vec(),
+        })?;
+        let done_ev = rig.recv_wl(0)?;
+        assert_eq!((done_ev.object_id, done_ev.opcode), (11, WL_CALLBACK_EVENT_DONE));
+        rig.finish()
+    }
+
+    #[test]
+    fn xwm_holds_buffer_and_region_destroy_until_deferred_commit_flushes(
+    ) -> Result<(), Box<dyn Error>> {
+        let (xwm_ch, xwm_handle) = xwm_channel_pair()?;
+        let mut rig = TestRig::start(None, Some(xwm_ch))?;
+
+        rig.send_u32_req(1, 1, &[2])?;
+        let wire_wm_base = advertise_xwm_global(&mut rig, 10, "xdg_wm_base", 6)?;
+        let wire_comp = bind_guest_global(&mut rig, 1, "wl_compositor", 5, 3)?;
+        let wire_shm = bind_guest_global(&mut rig, 2, "wl_shm", 1, 4)?;
+        let wire_surface = create_guest_surface(&mut rig, 3, wire_comp, 5)?;
+        let (_, wire_buffer) = create_guest_shm_buffer(&mut rig, 4, wire_shm, 6, 7)?;
+
+        rig.send_u32_wl(3, 1, &[8])?;
+        let GuestToHost::WlMessage {
+            object_id: cr_comp,
+            opcode: 1,
+            payload: cr_wire,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected create_region".into());
+        };
+        assert_eq!(cr_comp, wire_comp);
+        let wire_region = ArgReader::new(&cr_wire).read_u32()?;
+
+        // Premature set_opaque_region(8), wl_region.destroy(8), attach(7), commit, wl_buffer.destroy(7).
+        rig.send_u32_wl(5, WL_SURFACE_REQ_SET_OPAQUE_REGION, &[8])?;
+        rig.send_u32_wl(8, WL_REGION_REQ_DESTROY, &[])?;
+        rig.send_u32_wl(5, WL_SURFACE_REQ_ATTACH, &[7, 0, 0])?;
+        rig.send_u32_wl(5, WL_SURFACE_REQ_COMMIT, &[])?;
+        rig.send_u32_wl(7, WL_BUFFER_REQ_DESTROY, &[])?;
+
+        // AttachSurface arrives; neither wl_region.destroy nor wl_buffer.destroy may precede it.
+        assert!(xwm_handle.tx.send(XwmToBridge::AttachSurface {
+            x11_window: 0x800,
+            wl_surface_id: 5,
+            title: String::from("HeldDestroy"),
+            app_id: String::from("Held"),
+            override_redirect: false,
+        }));
+        let (wire_xdg_surface, _) =
+            expect_synthetic_toplevel_create(&mut rig, wire_wm_base, wire_surface, 10, 11)?;
+
+        rig.send_host(&HostToGuest::WlMessage {
+            object_id: wire_xdg_surface,
+            opcode: XDG_SURFACE_EVENT_CONFIGURE,
+            payload: 321u32.to_ne_bytes().to_vec(),
+        })?;
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_xdg_surface,
+                opcode: XDG_SURFACE_REQ_ACK_CONFIGURE,
+                payload: 321u32.to_ne_bytes().to_vec(),
+            }
+        );
+
+        let GuestToHost::WlMessage {
+            object_id: reg_surf,
+            opcode: WL_SURFACE_REQ_SET_OPAQUE_REGION,
+            payload: reg_wire,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected deferred set_opaque_region".into());
+        };
+        assert_eq!((reg_surf, ArgReader::new(&reg_wire).read_u32()?), (wire_surface, wire_region));
+
+        let GuestToHost::WlMessage {
+            object_id: att_surf,
+            opcode: WL_SURFACE_REQ_ATTACH,
+            payload: att_wire,
+        } = rig.recv_guest()?
+        else {
+            return Err("expected deferred attach".into());
+        };
+        assert_eq!((att_surf, ArgReader::new(&att_wire).read_u32()?), (wire_surface, wire_buffer));
+
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::ShmBufferWrite {
+                buffer_id: wire_buffer,
+                offset: 0,
+                bytes: vec![0xAA; 16],
+            }
+        );
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_surface,
+                opcode: WL_SURFACE_REQ_COMMIT,
+                payload: Vec::new(),
+            }
+        );
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_region,
+                opcode: WL_REGION_REQ_DESTROY,
+                payload: Vec::new(),
+            }
+        );
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_buffer,
+                opcode: WL_BUFFER_REQ_DESTROY,
+                payload: Vec::new(),
+            }
+        );
+        rig.finish()
+    }
+
+    #[test]
+    fn xwm_destroys_synthetic_xdg_before_wl_surface_destroy_and_rejects_destroyed_attach(
+    ) -> Result<(), Box<dyn Error>> {
+        let (xwm_ch, xwm_handle) = xwm_channel_pair()?;
+        let mut rig = TestRig::start(None, Some(xwm_ch))?;
+        let ids = setup_xwm_toplevel(&mut rig, &xwm_handle)?;
+
+        rig.send_u32_wl(4, WL_SURFACE_REQ_DESTROY, &[])?;
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: ids.toplevel,
+                opcode: XDG_TOPLEVEL_REQ_DESTROY,
+                payload: Vec::new(),
+            }
+        );
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: ids.surface,
+                opcode: XDG_SURFACE_REQ_DESTROY,
+                payload: Vec::new(),
+            }
+        );
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: 5,
+                opcode: WL_SURFACE_REQ_DESTROY,
+                payload: Vec::new(),
+            }
+        );
+
+        // Before host sends wl_display.delete_id for surface 4, XWM AttachSurface (both managed
+        // and override_redirect) must be ignored because surface 4 is already client-destroyed.
+        assert!(xwm_handle.tx.send(XwmToBridge::AttachSurface {
+            x11_window: 0x501,
+            wl_surface_id: 4,
+            title: String::from("Zombie"),
+            app_id: String::from("Zombie"),
+            override_redirect: false,
+        }));
+        assert!(xwm_handle.tx.send(XwmToBridge::AttachSurface {
+            x11_window: 0x502,
+            wl_surface_id: 4,
+            title: String::new(),
+            app_id: String::new(),
+            override_redirect: true,
+        }));
+        ping_pong_barrier(&mut rig, ids.wm_base, 900)?;
+        rig.finish()
+    }
+
+    #[test]
+    fn xwm_destroying_unready_surface_flushes_held_buffer_destroy_and_completes_callback(
+    ) -> Result<(), Box<dyn Error>> {
+        let (xwm_ch, _xwm_handle) = xwm_channel_pair()?;
+        let mut rig = TestRig::start(None, Some(xwm_ch))?;
+
+        rig.send_u32_req(1, 1, &[2])?;
+        let wire_comp = bind_guest_global(&mut rig, 1, "wl_compositor", 5, 3)?;
+        let wire_shm = bind_guest_global(&mut rig, 2, "wl_shm", 1, 4)?;
+        let wire_surface = create_guest_surface(&mut rig, 3, wire_comp, 5)?;
+        let (_, wire_buffer) = create_guest_shm_buffer(&mut rig, 4, wire_shm, 6, 7)?;
+
+        rig.send_u32_wl(5, WL_SURFACE_REQ_ATTACH, &[7, 0, 0])?;
+        rig.send_u32_wl(5, WL_SURFACE_REQ_FRAME, &[8])?;
+        rig.send_u32_wl(7, WL_BUFFER_REQ_DESTROY, &[])?;
+        rig.send_u32_wl(5, WL_SURFACE_REQ_DESTROY, &[])?;
+
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_buffer,
+                opcode: WL_BUFFER_REQ_DESTROY,
+                payload: Vec::new(),
+            }
+        );
+        assert_eq!(
+            rig.recv_guest()?,
+            GuestToHost::WlMessage {
+                object_id: wire_surface,
+                opcode: WL_SURFACE_REQ_DESTROY,
+                payload: Vec::new(),
+            }
+        );
+        let cb_done = rig.recv_wl(0)?;
+        assert_eq!((cb_done.object_id, cb_done.opcode), (8, WL_CALLBACK_EVENT_DONE));
+        let cb_del = rig.recv_wl(0)?;
+        assert_eq!((cb_del.object_id, cb_del.opcode), (1, WL_DISPLAY_EVENT_DELETE_ID));
+        assert_eq!(ArgReader::new(&cb_del.payload).read_u32()?, 8);
+        rig.finish()
+    }
+
+    #[test]
+    fn xwm_rewrites_wl_display_error_object_id_and_falls_back_to_display(
+    ) -> Result<(), Box<dyn Error>> {
+        let (xwm_ch, xwm_handle) = xwm_channel_pair()?;
+        let mut rig = TestRig::start(None, Some(xwm_ch))?;
+
+        rig.send_u32_req(1, 1, &[2])?;
+        let wire_wm_base = advertise_xwm_global(&mut rig, 10, "xdg_wm_base", 6)?;
+        assert_eq!(wire_wm_base, 3);
+        let wire_comp = bind_guest_global(&mut rig, 1, "wl_compositor", 5, 3)?;
+        assert_eq!(wire_comp, 4);
+        let wire_surface = create_guest_surface(&mut rig, 3, wire_comp, 4)?;
+        assert_eq!(wire_surface, 5);
+
+        let mut mapped_err = ArgWriter::new();
+        mapped_err.write_u32(wire_comp);
+        mapped_err.write_u32(7);
+        mapped_err.write_string("compositor error")?;
+        rig.send_host(&HostToGuest::WlMessage {
+            object_id: WL_DISPLAY_ID,
+            opcode: WL_DISPLAY_EVENT_ERROR,
+            payload: mapped_err.into_bytes(),
+        })?;
+        let mapped_ev = rig.recv_wl(0)?;
+        assert_eq!(
+            (mapped_ev.object_id, mapped_ev.opcode),
+            (WL_DISPLAY_ID, WL_DISPLAY_EVENT_ERROR)
+        );
+        let mut mar = ArgReader::new(&mapped_ev.payload);
+        assert_eq!(mar.read_u32()?, 3);
+        assert_eq!(mar.read_u32()?, 7);
+        assert_eq!(mar.read_string()?, "compositor error");
+        mar.finish()?;
+
+        // Free wire_surface (wire ID 5 -> guest ID 4), then send wl_display.error referencing
+        // the now-unmapped wire ID 5. It must map to WL_DISPLAY_ID (1), not raw wire ID 5.
+        rig.send_host(&HostToGuest::WlMessage {
+            object_id: WL_DISPLAY_ID,
+            opcode: WL_DISPLAY_EVENT_DELETE_ID,
+            payload: wire_surface.to_ne_bytes().to_vec(),
+        })?;
+        let del_ev = rig.recv_wl(0)?;
+        assert_eq!(
+            (del_ev.object_id, del_ev.opcode),
+            (WL_DISPLAY_ID, WL_DISPLAY_EVENT_DELETE_ID)
+        );
+        assert_eq!(ArgReader::new(&del_ev.payload).read_u32()?, 4);
+
+        let mut unmapped_err = ArgWriter::new();
+        unmapped_err.write_u32(wire_surface);
+        unmapped_err.write_u32(2);
+        unmapped_err.write_string("unmapped object error")?;
+        rig.send_host(&HostToGuest::WlMessage {
+            object_id: WL_DISPLAY_ID,
+            opcode: WL_DISPLAY_EVENT_ERROR,
+            payload: unmapped_err.into_bytes(),
+        })?;
+        let unmapped_ev = rig.recv_wl(0)?;
+        assert_eq!(
+            (unmapped_ev.object_id, unmapped_ev.opcode),
+            (WL_DISPLAY_ID, WL_DISPLAY_EVENT_ERROR)
+        );
+        let mut uar = ArgReader::new(&unmapped_ev.payload);
+        assert_eq!(uar.read_u32()?, WL_DISPLAY_ID);
+        assert_eq!(uar.read_u32()?, 2);
+        assert_eq!(uar.read_string()?, "unmapped object error");
+        uar.finish()?;
+
+        rig.finish()?;
+        drop(xwm_handle);
+        Ok(())
     }
 }

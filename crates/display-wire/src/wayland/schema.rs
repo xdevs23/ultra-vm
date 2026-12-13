@@ -2,12 +2,12 @@
 
 //! Allowlisted Wayland protocol schema and message validator.
 //!
-//! Covers every interface from the 11 allowlisted Wayland protocols (`wayland`,
+//! Covers every interface from the 12 allowlisted Wayland protocols (`wayland`,
 //! `xdg-shell`, `linux-dmabuf-v1`, `presentation-time`, `viewporter`,
 //! `fractional-scale-v1`, `linux-drm-syncobj-v1`, `tearing-control-v1`,
-//! `pointer-constraints-unstable-v1`, `relative-pointer-unstable-v1`, and
-//! `xdg-decoration-unstable-v1`), excluding clipboard/DnD (`wl_data_*`) and
-//! deprecated `wl_shell*`.
+//! `pointer-constraints-unstable-v1`, `relative-pointer-unstable-v1`,
+//! `xdg-decoration-unstable-v1`, and `xdg-output-unstable-v1`), excluding
+//! clipboard/DnD (`wl_data_*`) and deprecated `wl_shell*`.
 
 use std::error::Error;
 use std::fmt;
@@ -110,6 +110,9 @@ pub enum Interface {
     // `xdg-decoration-unstable-v1.xml`
     ZxdgDecorationManagerV1,
     ZxdgToplevelDecorationV1,
+    // `xdg-output-unstable-v1.xml`
+    ZxdgOutputManagerV1,
+    ZxdgOutputV1,
 }
 
 impl Interface {
@@ -159,6 +162,8 @@ impl Interface {
             Self::ZwpRelativePointerV1 => "zwp_relative_pointer_v1",
             Self::ZxdgDecorationManagerV1 => "zxdg_decoration_manager_v1",
             Self::ZxdgToplevelDecorationV1 => "zxdg_toplevel_decoration_v1",
+            Self::ZxdgOutputManagerV1 => "zxdg_output_manager_v1",
+            Self::ZxdgOutputV1 => "zxdg_output_v1",
         }
     }
 }
@@ -192,6 +197,7 @@ pub fn allowed_global(interface_name: &str) -> Option<(Interface, u32)> {
         "zwp_relative_pointer_manager_v1" => Some((Interface::ZwpRelativePointerManagerV1, 1)),
         "zwp_pointer_constraints_v1" => Some((Interface::ZwpPointerConstraintsV1, 1)),
         "zxdg_decoration_manager_v1" => Some((Interface::ZxdgDecorationManagerV1, 2)),
+        "zxdg_output_manager_v1" => Some((Interface::ZxdgOutputManagerV1, 3)),
         _ => None,
     }
 }
@@ -1122,6 +1128,29 @@ static ZXDG_TOPLEVEL_DECORATION_V1_REQUESTS: &[MessageSpec] = &[
 static ZXDG_TOPLEVEL_DECORATION_V1_EVENTS: &[MessageSpec] =
     &[msg("configure", &[ArgKind::Uint], false)];
 
+// --- xdg-output-unstable-v1.xml ---
+
+static ZXDG_OUTPUT_MANAGER_V1_REQUESTS: &[MessageSpec] = &[
+    msg("destroy", &[], true),
+    msg(
+        "get_xdg_output",
+        &[
+            ArgKind::NewId(Interface::ZxdgOutputV1),
+            obj(Interface::WlOutput),
+        ],
+        false,
+    ),
+];
+
+static ZXDG_OUTPUT_V1_REQUESTS: &[MessageSpec] = &[msg("destroy", &[], true)];
+static ZXDG_OUTPUT_V1_EVENTS: &[MessageSpec] = &[
+    msg("logical_position", &[ArgKind::Int, ArgKind::Int], false),
+    msg("logical_size", &[ArgKind::Int, ArgKind::Int], false),
+    msg("done", &[], false),
+    msg("name", &[STR], false),
+    msg("description", &[STR], false),
+];
+
 fn requests_for(interface: Interface) -> &'static [MessageSpec] {
     match interface {
         Interface::WlDisplay => WL_DISPLAY_REQUESTS,
@@ -1164,6 +1193,8 @@ fn requests_for(interface: Interface) -> &'static [MessageSpec] {
         Interface::ZwpRelativePointerV1 => ZWP_RELATIVE_POINTER_V1_REQUESTS,
         Interface::ZxdgDecorationManagerV1 => ZXDG_DECORATION_MANAGER_V1_REQUESTS,
         Interface::ZxdgToplevelDecorationV1 => ZXDG_TOPLEVEL_DECORATION_V1_REQUESTS,
+        Interface::ZxdgOutputManagerV1 => ZXDG_OUTPUT_MANAGER_V1_REQUESTS,
+        Interface::ZxdgOutputV1 => ZXDG_OUTPUT_V1_REQUESTS,
         Interface::WlCallback | Interface::WpPresentationFeedback => &[],
     }
 }
@@ -1195,6 +1226,7 @@ fn events_for(interface: Interface) -> &'static [MessageSpec] {
         Interface::ZwpConfinedPointerV1 => ZWP_CONFINED_POINTER_V1_EVENTS,
         Interface::ZwpRelativePointerV1 => ZWP_RELATIVE_POINTER_V1_EVENTS,
         Interface::ZxdgToplevelDecorationV1 => ZXDG_TOPLEVEL_DECORATION_V1_EVENTS,
+        Interface::ZxdgOutputV1 => ZXDG_OUTPUT_V1_EVENTS,
         Interface::WlCompositor
         | Interface::WlShmPool
         | Interface::WlRegion
@@ -1211,7 +1243,8 @@ fn events_for(interface: Interface) -> &'static [MessageSpec] {
         | Interface::WpTearingControlV1
         | Interface::ZwpPointerConstraintsV1
         | Interface::ZwpRelativePointerManagerV1
-        | Interface::ZxdgDecorationManagerV1 => &[],
+        | Interface::ZxdgDecorationManagerV1
+        | Interface::ZxdgOutputManagerV1 => &[],
     }
 }
 
@@ -1381,6 +1414,11 @@ mod tests {
                 "zxdg_decoration_manager_v1",
                 Interface::ZxdgDecorationManagerV1,
                 2,
+            ),
+            (
+                "zxdg_output_manager_v1",
+                Interface::ZxdgOutputManagerV1,
+                3,
             ),
         ];
         for (name, iface, max_ver) in allowed {
@@ -1662,6 +1700,70 @@ mod tests {
                 opcode: 99
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_xdg_output_manager_and_output() -> Result<(), Box<dyn Error>> {
+        assert_eq!(
+            allowed_global("zxdg_output_manager_v1"),
+            Some((Interface::ZxdgOutputManagerV1, 3))
+        );
+        assert_eq!(allowed_global("zxdg_output_v1"), None);
+        assert_eq!(Interface::ZxdgOutputV1.name(), "zxdg_output_v1");
+
+        // zxdg_output_manager_v1: destroy (0) and get_xdg_output (1), no events.
+        let destroy_mgr = inspect_message(Interface::ZxdgOutputManagerV1, Direction::Request, 0, &[])?;
+        assert!(destroy_mgr.is_destructor);
+        assert_eq!(destroy_mgr.expected_fds, 0);
+        assert!(spec(Interface::ZxdgOutputManagerV1, Direction::Event, 0).is_none());
+
+        let mut get_out = ArgWriter::new();
+        get_out.write_u32(15);
+        get_out.write_u32(9);
+        let inspected = inspect_message(
+            Interface::ZxdgOutputManagerV1,
+            Direction::Request,
+            1,
+            get_out.as_bytes(),
+        )?;
+        assert_eq!(inspected.spec.name, "get_xdg_output");
+        assert!(!inspected.is_destructor);
+        assert_eq!(inspected.expected_fds, 0);
+        assert_eq!(inspected.new_objects, vec![(15, Interface::ZxdgOutputV1)]);
+        assert_eq!(inspected.object_refs, vec![(9, Some(Interface::WlOutput))]);
+
+        // zxdg_output_v1: destroy (0) request.
+        let destroy_out = inspect_message(Interface::ZxdgOutputV1, Direction::Request, 0, &[])?;
+        assert!(destroy_out.is_destructor);
+
+        // zxdg_output_v1 events: logical_position (0), logical_size (1), done (2), name (3), description (4).
+        let mut pos = ArgWriter::new();
+        pos.write_i32(1920);
+        pos.write_i32(0);
+        let ev0 = inspect_message(Interface::ZxdgOutputV1, Direction::Event, 0, pos.as_bytes())?;
+        assert_eq!(ev0.spec.name, "logical_position");
+
+        let mut size = ArgWriter::new();
+        size.write_i32(2560);
+        size.write_i32(1440);
+        let ev1 = inspect_message(Interface::ZxdgOutputV1, Direction::Event, 1, size.as_bytes())?;
+        assert_eq!(ev1.spec.name, "logical_size");
+
+        let ev2 = inspect_message(Interface::ZxdgOutputV1, Direction::Event, 2, &[])?;
+        assert_eq!(ev2.spec.name, "done");
+
+        let mut name = ArgWriter::new();
+        name.write_string("DP-1")?;
+        let ev3 = inspect_message(Interface::ZxdgOutputV1, Direction::Event, 3, name.as_bytes())?;
+        assert_eq!(ev3.spec.name, "name");
+
+        let mut desc = ArgWriter::new();
+        desc.write_string("LG Electronics 27GN950")?;
+        let ev4 = inspect_message(Interface::ZxdgOutputV1, Direction::Event, 4, desc.as_bytes())?;
+        assert_eq!(ev4.spec.name, "description");
+
+        assert!(spec(Interface::ZxdgOutputV1, Direction::Event, 5).is_none());
         Ok(())
     }
 }

@@ -82,11 +82,11 @@ pub enum GuestToHost {
         /// Initial size of the shared memory pool in bytes.
         size: i32,
     },
-    /// Copies pixel bytes written by the guest into the host-side backing memfd of a `wl_shm_pool`.
-    ShmPoolWrite {
-        /// Target `wl_shm_pool` object ID.
-        pool_id: u32,
-        /// Byte offset inside the pool.
+    /// Copies pixel bytes written by the guest into the host-side backing memfd of a `wl_shm` `wl_buffer`.
+    ShmBufferWrite {
+        /// Target `wl_buffer` object ID created from a `wl_shm_pool`.
+        buffer_id: u32,
+        /// Byte offset inside the backing pool memfd.
         offset: u32,
         /// Raw bytes to write at `offset`.
         bytes: Vec<u8>,
@@ -232,7 +232,7 @@ const G2H_WL_MESSAGE: u8 = 2;
 const G2H_DMABUF_ADD: u8 = 3;
 const G2H_SYNCOBJ_IMPORT_TIMELINE: u8 = 4;
 const G2H_SHM_CREATE_POOL: u8 = 5;
-const G2H_SHM_POOL_WRITE: u8 = 6;
+const G2H_SHM_BUFFER_WRITE: u8 = 6;
 
 const H2G_HELLO_ACK: u8 = 1;
 const H2G_WL_MESSAGE: u8 = 2;
@@ -277,7 +277,7 @@ impl FrameMessage for GuestToHost {
             Self::DmabufAdd { .. } => G2H_DMABUF_ADD,
             Self::SyncobjImportTimeline { .. } => G2H_SYNCOBJ_IMPORT_TIMELINE,
             Self::ShmCreatePool { .. } => G2H_SHM_CREATE_POOL,
-            Self::ShmPoolWrite { .. } => G2H_SHM_POOL_WRITE,
+            Self::ShmBufferWrite { .. } => G2H_SHM_BUFFER_WRITE,
         }
     }
 
@@ -331,12 +331,12 @@ impl FrameMessage for GuestToHost {
                 out.extend_from_slice(&pool_id.to_le_bytes());
                 out.extend_from_slice(&size.to_le_bytes());
             }
-            Self::ShmPoolWrite {
-                pool_id,
+            Self::ShmBufferWrite {
+                buffer_id,
                 offset,
                 bytes,
             } => {
-                out.extend_from_slice(&pool_id.to_le_bytes());
+                out.extend_from_slice(&buffer_id.to_le_bytes());
                 out.extend_from_slice(&offset.to_le_bytes());
                 out.extend_from_slice(bytes);
             }
@@ -419,15 +419,15 @@ impl FrameMessage for GuestToHost {
                     size: read_i32_le(payload, 8),
                 })
             }
-            G2H_SHM_POOL_WRITE => {
+            G2H_SHM_BUFFER_WRITE => {
                 if payload.len() < 8 {
                     return Err(VsockProtoError::InvalidPayloadLength {
                         tag,
                         len: payload.len(),
                     });
                 }
-                Ok(Self::ShmPoolWrite {
-                    pool_id: read_u32_le(payload, 0),
+                Ok(Self::ShmBufferWrite {
+                    buffer_id: read_u32_le(payload, 0),
                     offset: read_u32_le(payload, 4),
                     bytes: payload[8..].to_vec(),
                 })
@@ -867,8 +867,8 @@ mod tests {
                 pool_id: 21,
                 size: 1_048_576,
             },
-            GuestToHost::ShmPoolWrite {
-                pool_id: 21,
+            GuestToHost::ShmBufferWrite {
+                buffer_id: 22,
                 offset: 64,
                 bytes: vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE],
             },

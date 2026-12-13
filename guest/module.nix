@@ -26,6 +26,7 @@ let
   ];
 
   reportDir = "/run/isolated-vm";
+  rootRuntimeDir = "/run/user/0";
   reportVariables = lib.mapAttrs (_: name: "${reportDir}/${name}.json") {
     ISOLATED_VM_MEMORY_REPORT = "memory-report";
     ISOLATED_VM_CPU_REPORT = "cpu-report";
@@ -745,9 +746,10 @@ in
     systemd.tmpfiles.rules = [
       "d /run/wlproxy 0700 root root -"
       "d /nix/.rw-store/build 0755 root root -"
-      "d /run/user/0 0700 root root -"
+      "d ${rootRuntimeDir} 0700 root root -"
       "d /tmp/.X11-unix 1777 root root -"
-    ];
+    ]
+    ++ lib.optional cfg.display.enable "f /var/lib/systemd/linger/root 0644 root root -";
 
     systemd.services.isolated-vm-trim = {
       description = "isolated-vm disk trim";
@@ -796,17 +798,23 @@ in
     systemd.services.isolated-vm-display-guest = lib.mkIf cfg.display.enable {
       description = "isolated-vm guest Wayland display proxy";
       wantedBy = [ "multi-user.target" ];
-      after = [ "isolated-vm-setup.service" ];
+      wants = [ "user-runtime-dir@0.service" ];
+      after = [
+        "isolated-vm-setup.service"
+        "user-runtime-dir@0.service"
+      ];
+      environment.XDG_RUNTIME_DIR = rootRuntimeDir;
       unitConfig = {
         RequiresMountsFor = [ runtimeDir ];
         ConditionPathExists = "${runtimeDir}/display-port";
       };
       serviceConfig = {
+        Type = "notify";
         ExecStart = lib.concatStringsSep " " (
           [
             "${stack.display-guest}/bin/isolated-vm-display-guest"
             "--wayland-socket"
-            "/run/user/0/wayland-0"
+            "${rootRuntimeDir}/wayland-0"
           ]
           ++ lib.optionals cfg.display.xwayland [
             "--xwayland-bin"
@@ -848,11 +856,13 @@ in
       wants = [
         "isolated-vm-setup.service"
         "isolated-vm-voidport.service"
-      ];
+      ]
+      ++ lib.optional cfg.display.enable "isolated-vm-display-guest.service";
       after = [
         "isolated-vm-setup.service"
         "isolated-vm-voidport.service"
-      ];
+      ]
+      ++ lib.optional cfg.display.enable "isolated-vm-display-guest.service";
       environment = {
         HOME = "/root";
         USER = "root";
@@ -999,7 +1009,7 @@ in
       }
       // lib.optionalAttrs cfg.display.enable (
         {
-          XDG_RUNTIME_DIR = "/run/user/0";
+          XDG_RUNTIME_DIR = rootRuntimeDir;
           WAYLAND_DISPLAY = "wayland-0";
         }
         // lib.optionalAttrs cfg.display.xwayland {

@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags};
-use rustix::fs::{chmod, Mode};
+use rustix::fs::{chmod, fcntl_getfl, fcntl_setfl, Mode, OFlags};
 use rustix::io::{fcntl_setfd, Errno, FdFlags};
 use rustix::net::{
     accept_with, bind, listen, socket_with, socketpair, AddressFamily, SocketAddrUnix, SocketFlags,
@@ -28,7 +29,34 @@ use crate::bridge::Bridge;
 use crate::ioctl::{DisplayExporter, KernelDisplayExporter};
 use crate::xwm::{xwm_channel_pair, Xwm};
 
-const X11_SOCKET_DIR: &str = "/tmp/.X11-unix";
+/// Standard directory holding local X11 Unix domain sockets.
+pub const X11_SOCKET_DIR: &str = "/tmp/.X11-unix";
+const INITIAL_RESTART_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(2);
+const HEALTHY_RUN_DURATION: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug)]
+struct RestartBackoff {
+    next_delay: Duration,
+}
+
+impl RestartBackoff {
+    const fn new() -> Self {
+        Self {
+            next_delay: INITIAL_RESTART_BACKOFF,
+        }
+    }
+
+    fn record_failure(&mut self) -> Duration {
+        let delay = self.next_delay;
+        self.next_delay = self.next_delay.saturating_mul(2).min(MAX_RESTART_BACKOFF);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.next_delay = INITIAL_RESTART_BACKOFF;
+    }
+}
 
 /// Host display proxy transport target dialed for every guest client session.
 #[derive(Clone, Debug)]
@@ -93,32 +121,47 @@ impl Error for XwaylandError {
     }
 }
 
-/// Binds `/tmp/.X11-unix/X<display_num>` and waits for X11 client connections to launch
+/// Waits for X11 client connections on an already-bound X11 listening socket and launches
 /// `Xwayland` on demand in rootless mode.
 ///
 /// # Errors
 ///
-/// Fails if the X11 listening socket cannot be created or polled.
+/// Fails if polling the X11 listening socket fails.
 pub fn run_xwayland_watcher(
     xwayland_bin: &Path,
     display_num: u32,
+    listen_fd: &OwnedFd,
+    socket_path: &Path,
     endpoint: &HostEndpoint,
     spawn_lock: &Arc<Mutex<()>>,
 ) -> Result<(), XwaylandError> {
-    let (listen_fd, socket_path) = bind_x11_listener(Path::new(X11_SOCKET_DIR), display_num)?;
     vm_log::log!(
         "Xwayland on-demand listener ready on :{} ({})",
         display_num,
         socket_path.display()
     );
 
+    let mut backoff = RestartBackoff::new();
     loop {
-        wait_for_incoming_x11(&listen_fd)?;
-        launch_once(xwayland_bin, display_num, &listen_fd, endpoint, spawn_lock);
+        wait_for_incoming_x11(listen_fd)?;
+        launch_once(
+            xwayland_bin,
+            display_num,
+            listen_fd,
+            endpoint,
+            spawn_lock,
+            &mut backoff,
+        );
     }
 }
 
-fn bind_x11_listener(dir: &Path, display_num: u32) -> Result<(OwnedFd, PathBuf), XwaylandError> {
+/// Prepares `dir` and binds a `CLOEXEC` listening Unix stream socket at `<dir>/X<display_num>`.
+///
+/// # Errors
+///
+/// Fails if creating or setting permissions on `dir` fails, or if binding or listening on the
+/// X11 Unix socket fails.
+pub fn bind_x11_listener(dir: &Path, display_num: u32) -> Result<(OwnedFd, PathBuf), XwaylandError> {
     fs::create_dir_all(dir).map_err(XwaylandError::CreateDir)?;
     chmod(dir, Mode::from_raw_mode(0o1777))
         .map_err(|err| XwaylandError::CreateDir(err.into()))?;
@@ -167,26 +210,68 @@ fn wait_for_incoming_x11(listen_fd: &OwnedFd) -> Result<(), XwaylandError> {
 }
 
 fn drain_rejected_x11_client(listen_fd: &OwnedFd) {
-    match accept_with(listen_fd, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK) {
-        Ok(client) => drop(client),
-        Err(err) if err == Errno::AGAIN || err == Errno::WOULDBLOCK => {}
-        Err(err) => vm_log::log!("failed to drain rejected X11 client: {err}"),
+    let saved_flags = match fcntl_getfl(listen_fd.as_fd()) {
+        Ok(flags) => flags,
+        Err(err) => {
+            vm_log::log!("failed to read flags on X11 listening socket: {err}");
+            return;
+        }
+    };
+    let added_nonblock = !saved_flags.contains(OFlags::NONBLOCK);
+    if added_nonblock {
+        if let Err(err) = fcntl_setfl(listen_fd.as_fd(), saved_flags | OFlags::NONBLOCK) {
+            vm_log::log!("failed to set O_NONBLOCK on X11 listening socket: {err}");
+            return;
+        }
+    }
+
+    loop {
+        match accept_with(listen_fd, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK) {
+            Ok(client) => drop(client),
+            Err(Errno::INTR) => {}
+            Err(err) if err == Errno::AGAIN || err == Errno::WOULDBLOCK => break,
+            Err(err) => {
+                vm_log::log!("failed to drain rejected X11 client: {err}");
+                break;
+            }
+        }
+    }
+
+    if added_nonblock {
+        if let Err(err) = fcntl_setfl(listen_fd.as_fd(), saved_flags) {
+            vm_log::log!("failed to restore flags on X11 listening socket: {err}");
+        }
     }
 }
 
-fn launch_once(
+fn drain_and_backoff(listen_fd: &OwnedFd, backoff: &mut RestartBackoff) {
+    drain_rejected_x11_client(listen_fd);
+    thread::sleep(backoff.record_failure());
+}
+
+struct RunningXwayland {
+    child: std::process::Child,
+    started_at: Instant,
+    wayland_bridge_fd: OwnedFd,
+    host_fd: OwnedFd,
+    exporter: Option<Box<dyn DisplayExporter>>,
+    xwm_channel: crate::xwm::XwmChannel,
+    xwm_socket_fd: OwnedFd,
+    xwm_handle: crate::xwm::XwmBridgeHandle,
+}
+
+fn start_xwayland_session(
     xwayland_bin: &Path,
     display_num: u32,
     listen_fd: &OwnedFd,
     endpoint: &HostEndpoint,
     spawn_lock: &Arc<Mutex<()>>,
-) {
+) -> Option<RunningXwayland> {
     let host_fd = match endpoint.connect() {
         Ok(fd) => fd,
         Err(err) => {
             vm_log::log!("cannot dial host display proxy for Xwayland: {err}");
-            drain_rejected_x11_client(listen_fd);
-            return;
+            return None;
         }
     };
 
@@ -195,8 +280,7 @@ fn launch_once(
         Ok(None) => None,
         Err(err) => {
             vm_log::log!("failed to open /dev/ftlproxy-display session for Xwayland: {err}");
-            drain_rejected_x11_client(listen_fd);
-            return;
+            return None;
         }
     };
 
@@ -209,8 +293,7 @@ fn launch_once(
         Ok(pair) => pair,
         Err(err) => {
             vm_log::log!("failed to create Xwayland Wayland socketpair: {err}");
-            drain_rejected_x11_client(listen_fd);
-            return;
+            return None;
         }
     };
 
@@ -223,8 +306,7 @@ fn launch_once(
         Ok(pair) => pair,
         Err(err) => {
             vm_log::log!("failed to create Xwayland WM socketpair: {err}");
-            drain_rejected_x11_client(listen_fd);
-            return;
+            return None;
         }
     };
 
@@ -232,12 +314,12 @@ fn launch_once(
         Ok(pair) => pair,
         Err(err) => {
             vm_log::log!("failed to create XWM channel pair: {err}");
-            drain_rejected_x11_client(listen_fd);
-            return;
+            return None;
         }
     };
 
-    let mut child = match spawn_xwayland_locked(
+    let started_at = Instant::now();
+    let child = match spawn_xwayland_locked(
         xwayland_bin,
         display_num,
         listen_fd,
@@ -248,13 +330,43 @@ fn launch_once(
         Ok(child) => child,
         Err(err) => {
             vm_log::log!("failed to spawn {}: {err}", xwayland_bin.display());
-            drain_rejected_x11_client(listen_fd);
-            return;
+            return None;
         }
     };
     drop(wayland_child_fd);
     drop(xwm_child_fd);
 
+    Some(RunningXwayland {
+        child,
+        started_at,
+        wayland_bridge_fd,
+        host_fd,
+        exporter,
+        xwm_channel,
+        xwm_socket_fd,
+        xwm_handle,
+    })
+}
+
+fn launch_once(
+    xwayland_bin: &Path,
+    display_num: u32,
+    listen_fd: &OwnedFd,
+    endpoint: &HostEndpoint,
+    spawn_lock: &Arc<Mutex<()>>,
+    backoff: &mut RestartBackoff,
+) {
+    let Some(mut session) =
+        start_xwayland_session(xwayland_bin, display_num, listen_fd, endpoint, spawn_lock)
+    else {
+        drain_and_backoff(listen_fd, backoff);
+        return;
+    };
+
+    let wayland_bridge_fd = session.wayland_bridge_fd;
+    let host_fd = session.host_fd;
+    let exporter = session.exporter;
+    let xwm_channel = session.xwm_channel;
     let bridge_thread = thread::spawn(move || {
         match Bridge::new(wayland_bridge_fd, host_fd, exporter, Some(xwm_channel)) {
             Ok(mut bridge) => {
@@ -266,6 +378,8 @@ fn launch_once(
         }
     });
 
+    let xwm_socket_fd = session.xwm_socket_fd;
+    let xwm_handle = session.xwm_handle;
     let xwm_thread = thread::spawn(move || match Xwm::connect(xwm_socket_fd, xwm_handle) {
         Ok(mut xwm) => {
             if let Err(err) = xwm.run() {
@@ -275,16 +389,34 @@ fn launch_once(
         Err(err) => vm_log::log!("rootless XWM failed to connect: {err}"),
     });
 
-    match child.wait() {
-        Ok(status) => vm_log::log!("Xwayland :{display_num} exited with status {status}"),
-        Err(err) => vm_log::log!("failed waiting for Xwayland :{display_num}: {err}"),
+    match session.child.wait() {
+        Ok(status) => {
+            vm_log::log!("Xwayland :{display_num} exited with status {status}");
+        }
+        Err(err) => {
+            vm_log::log!("failed waiting for Xwayland :{display_num}: {err}");
+        }
     }
+    let uptime = session.started_at.elapsed();
 
     if bridge_thread.join().is_err() {
         vm_log::log!("Xwayland bridge thread panicked");
     }
     if xwm_thread.join().is_err() {
         vm_log::log!("XWM thread panicked");
+    }
+
+    if uptime >= HEALTHY_RUN_DURATION {
+        backoff.reset();
+    } else {
+        drain_rejected_x11_client(listen_fd);
+        let delay = backoff.record_failure();
+        vm_log::log!(
+            "Xwayland :{display_num} exited quickly after {}ms; backing off for {}ms",
+            uptime.as_millis(),
+            delay.as_millis()
+        );
+        thread::sleep(delay);
     }
 }
 
@@ -344,11 +476,16 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::os::fd::AsFd;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::fs::{fcntl_getfl, OFlags};
     use rustix::io::{fcntl_getfd, FdFlags};
 
-    use super::{bind_x11_listener, clear_cloexec, set_cloexec};
+    use super::{
+        bind_x11_listener, clear_cloexec, drain_rejected_x11_client, set_cloexec, RestartBackoff,
+    };
 
     #[test]
     fn bind_x11_listener_creates_cloexec_socket_and_toggles_flag() -> Result<(), Box<dyn Error>> {
@@ -364,6 +501,45 @@ mod tests {
         assert!(fcntl_getfd(fd.as_fd())?.contains(FdFlags::CLOEXEC));
 
         drop(fd);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn drain_clears_all_pending_x11_clients_and_backoff_caps_and_resets() -> Result<(), Box<dyn Error>>
+    {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("ivm-x11-drain-{nanos}"));
+        let (listen_fd, sock_path) = bind_x11_listener(&dir, 98)?;
+
+        assert!(!fcntl_getfl(listen_fd.as_fd())?.contains(OFlags::NONBLOCK));
+        let clients = [
+            UnixStream::connect(&sock_path)?,
+            UnixStream::connect(&sock_path)?,
+            UnixStream::connect(&sock_path)?,
+        ];
+        drain_rejected_x11_client(&listen_fd);
+        assert!(!fcntl_getfl(listen_fd.as_fd())?.contains(OFlags::NONBLOCK));
+        drop(clients);
+
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut fds = [PollFd::new(&listen_fd, PollFlags::IN)];
+        assert_eq!(poll(&mut fds, Some(&zero))?, 0);
+
+        let mut backoff = RestartBackoff::new();
+        assert_eq!(backoff.record_failure(), Duration::from_millis(200));
+        assert_eq!(backoff.record_failure(), Duration::from_millis(400));
+        assert_eq!(backoff.record_failure(), Duration::from_millis(800));
+        assert_eq!(backoff.record_failure(), Duration::from_millis(1600));
+        assert_eq!(backoff.record_failure(), Duration::from_secs(2));
+        assert_eq!(backoff.record_failure(), Duration::from_secs(2));
+        backoff.reset();
+        assert_eq!(backoff.record_failure(), Duration::from_millis(200));
+
+        drop(listen_fd);
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

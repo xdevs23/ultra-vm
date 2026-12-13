@@ -21,7 +21,7 @@ use isolated_vm_display_wire::redeem::{DisplayToken, RedeemClient, PROTOCOL_VERS
 use isolated_vm_display_wire::vsock_proto::{
     encode_frame, FrameReader, GuestToHost, HostToGuest, PROTOCOL_VERSION,
 };
-use isolated_vm_display_wire::wayland::schema::security_context;
+use isolated_vm_display_wire::wayland::schema::{security_context, Interface};
 use isolated_vm_display_wire::wayland::wire::{
     ArgReader, ArgWriter, WireMessage, WireReader, WireWriter,
 };
@@ -63,7 +63,7 @@ fn poll_with_timeout(
 
 struct TestHarness {
     guest: UnixStream,
-    compositor: UnixStream,
+    compositor: Option<UnixStream>,
     broker: UnixStream,
     guest_reader: FrameReader,
     comp_reader: WireReader,
@@ -102,7 +102,7 @@ impl TestHarness {
 
         Ok(Self {
             guest,
-            compositor,
+            compositor: Some(compositor),
             broker,
             guest_reader: FrameReader::new(),
             comp_reader: WireReader::new(),
@@ -146,14 +146,18 @@ impl TestHarness {
     }
 
     fn comp_send(&mut self, msg: WireMessage) -> Result<(), Box<dyn Error>> {
+        let compositor = self
+            .compositor
+            .as_ref()
+            .ok_or("compositor socket already closed")?;
         self.comp_writer.enqueue(msg)?;
         let deadline = Instant::now() + TEST_IO_TIMEOUT;
         loop {
-            match self.comp_writer.flush(self.compositor.as_fd())? {
+            match self.comp_writer.flush(compositor.as_fd())? {
                 FlushStatus::Drained => return Ok(()),
                 FlushStatus::WouldBlock => {
                     poll_with_timeout(
-                        self.compositor.as_fd(),
+                        compositor.as_fd(),
                         PollFlags::OUT,
                         deadline,
                         "compositor socket writable",
@@ -163,17 +167,27 @@ impl TestHarness {
         }
     }
 
+    fn close_compositor(&mut self) {
+        if let Some(compositor) = self.compositor.take() {
+            drop(compositor);
+        }
+    }
+
     fn comp_recv(&mut self, expected_fds: usize) -> Result<WireMessage, Box<dyn Error>> {
+        let compositor = self
+            .compositor
+            .as_ref()
+            .ok_or("compositor socket already closed")?;
         let deadline = Instant::now() + TEST_IO_TIMEOUT;
         loop {
             if let Some(msg) = self.comp_reader.pop_message(expected_fds)? {
                 return Ok(msg);
             }
-            match self.comp_reader.read_from(self.compositor.as_fd())? {
+            match self.comp_reader.read_from(compositor.as_fd())? {
                 ReadStatus::Progress(_) => {}
                 ReadStatus::WouldBlock => {
                     poll_with_timeout(
-                        self.compositor.as_fd(),
+                        compositor.as_fd(),
                         PollFlags::IN,
                         deadline,
                         "compositor Wayland message",
@@ -606,13 +620,6 @@ fn shm_pool_create_write_resize_and_buffer_bounds() -> Result<(), Box<dyn Error>
         .next()
         .ok_or("expected memfd from create_pool")?;
 
-    // Write pixel bytes into pool.
-    h.guest_send(&GuestToHost::ShmPoolWrite {
-        pool_id: 4,
-        offset: 8,
-        bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
-    })?;
-
     // Resize pool to 128 bytes.
     let mut resize_args = ArgWriter::new();
     resize_args.write_i32(128);
@@ -624,20 +631,10 @@ fn shm_pool_create_write_resize_and_buffer_bounds() -> Result<(), Box<dyn Error>
     let resize_msg = h.comp_recv(0)?;
     assert_eq!((resize_msg.object_id, resize_msg.opcode), (4, 2));
 
-    // Verify memfd bytes are visible to host compositor.
-    let mut buf = [0u8; 4];
-    let read_n = pread(&pool_fd, &mut buf, 8)?;
-    assert_eq!(read_n, 4);
-    assert_eq!(buf, [0xDE, 0xAD, 0xBE, 0xEF]);
-
-    // Valid create_buffer (offset=0, 4x4, stride=16 -> 64 <= 128).
     let mut cb = ArgWriter::new();
-    cb.write_u32(5);
-    cb.write_i32(0);
-    cb.write_i32(4);
-    cb.write_i32(4);
-    cb.write_i32(16);
-    cb.write_u32(0);
+    for val in [5i32, 0, 4, 4, 16, 0] {
+        cb.write_i32(val);
+    }
     h.guest_send(&GuestToHost::WlMessage {
         object_id: 4,
         opcode: 0,
@@ -646,16 +643,60 @@ fn shm_pool_create_write_resize_and_buffer_bounds() -> Result<(), Box<dyn Error>
     let cb_msg = h.comp_recv(0)?;
     assert_eq!((cb_msg.object_id, cb_msg.opcode), (4, 0));
 
-    // Out-of-bounds create_buffer (offset=64, 4x8, stride=16 -> 192 > 128) must be rejected!
-    let mut bad_cb = ArgWriter::new();
-    bad_cb.write_u32(6);
-    bad_cb.write_i32(64);
-    bad_cb.write_i32(4);
-    bad_cb.write_i32(8);
-    bad_cb.write_i32(16);
-    bad_cb.write_u32(0);
+    // Destroy wl_shm_pool (id=4) and delete its ID, then write via live wl_buffer (id=5).
     h.guest_send(&GuestToHost::WlMessage {
         object_id: 4,
+        opcode: 1,
+        payload: Vec::new(),
+    })?;
+    let destroy_pool_msg = h.comp_recv(0)?;
+    assert_eq!((destroy_pool_msg.object_id, destroy_pool_msg.opcode), (4, 1));
+    h.comp_send(WireMessage {
+        object_id: 1,
+        opcode: 1,
+        payload: 4u32.to_ne_bytes().to_vec(),
+        fds: Vec::new(),
+    })?;
+    assert_eq!(
+        h.guest_recv()?,
+        HostToGuest::WlMessage {
+            object_id: 1,
+            opcode: 1,
+            payload: 4u32.to_ne_bytes().to_vec(),
+        }
+    );
+
+    h.guest_send(&GuestToHost::ShmBufferWrite {
+        buffer_id: 5,
+        offset: 8,
+        bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    })?;
+    h.guest_send(&GuestToHost::WlMessage {
+        object_id: 1,
+        opcode: 0,
+        payload: 4u32.to_ne_bytes().to_vec(),
+    })?;
+    let sync_msg = h.comp_recv(0)?;
+    assert_eq!((sync_msg.object_id, sync_msg.opcode), (1, 0));
+
+    let mut buf = [0u8; 4];
+    assert_eq!(pread(&pool_fd, &mut buf, 8)?, 4);
+    assert_eq!(buf, [0xDE, 0xAD, 0xBE, 0xEF]);
+
+    h.guest_send(&GuestToHost::ShmCreatePool {
+        shm_id: 3,
+        pool_id: 6,
+        size: 128,
+    })?;
+    let second_pool_msg = h.comp_recv(1)?;
+    assert_eq!((second_pool_msg.object_id, second_pool_msg.opcode), (3, 0));
+
+    let mut bad_cb = ArgWriter::new();
+    for val in [7i32, 64, 4, 8, 16, 0] {
+        bad_cb.write_i32(val);
+    }
+    h.guest_send(&GuestToHost::WlMessage {
+        object_id: 6,
         opcode: 0,
         payload: bad_cb.into_bytes(),
     })?;
@@ -994,7 +1035,7 @@ fn hide_and_show_unmaps_remaps_and_suppresses_frame_callbacks() -> Result<(), Bo
     let mut h = TestHarness::start(DisplayPolicy::On, "vis-vm", None)?;
     setup_toplevel_and_buffer(&mut h)?;
 
-    // Attach buffer 10 + request frame callback 20 + commit.
+    // Attach buffer 10 + request frame callback 11 + commit.
     let mut att = ArgWriter::new();
     att.write_u32(10);
     att.write_i32(0);
@@ -1007,7 +1048,7 @@ fn hide_and_show_unmaps_remaps_and_suppresses_frame_callbacks() -> Result<(), Bo
     let _att = h.comp_recv(0)?;
 
     let mut frame_req = ArgWriter::new();
-    frame_req.write_u32(20);
+    frame_req.write_u32(11);
     h.guest_send(&GuestToHost::WlMessage {
         object_id: 6,
         opcode: 3,
@@ -1032,17 +1073,17 @@ fn hide_and_show_unmaps_remaps_and_suppresses_frame_callbacks() -> Result<(), Bo
     let unmap_commit = h.comp_recv(0)?;
     assert_eq!((unmap_commit.object_id, unmap_commit.opcode), (6, 6));
 
-    // Host sends wl_callback.done(20) + delete_id(20) while hidden -> proxy holds both!
+    // Host sends wl_callback.done(11) + delete_id(11) while hidden -> proxy holds both!
     let mut done_args = ArgWriter::new();
     done_args.write_u32(12345);
     h.comp_send(WireMessage {
-        object_id: 20,
+        object_id: 11,
         opcode: 0,
         payload: done_args.into_bytes(),
         fds: Vec::new(),
     })?;
     let mut del_args = ArgWriter::new();
-    del_args.write_u32(20);
+    del_args.write_u32(11);
     h.comp_send(WireMessage {
         object_id: 1,
         opcode: 1,
@@ -1070,7 +1111,7 @@ fn hide_and_show_unmaps_remaps_and_suppresses_frame_callbacks() -> Result<(), Bo
     ));
 
     // Show: broker sends SetVisibility(false) -> proxy sends attach(10) + damage_buffer + commit
-    // and flushes the held wl_callback.done(20) + delete_id(20)!
+    // and flushes the held wl_callback.done(11) + delete_id(11)!
     h.broker_send(BrokerToHost::SetVisibility { hidden: false })?;
     let remap_attach = h.comp_recv(0)?;
     assert_eq!((remap_attach.object_id, remap_attach.opcode), (6, 1));
@@ -1086,7 +1127,7 @@ fn hide_and_show_unmaps_remaps_and_suppresses_frame_callbacks() -> Result<(), Bo
     assert!(matches!(
         released_done,
         HostToGuest::WlMessage {
-            object_id: 20,
+            object_id: 11,
             opcode: 0,
             ..
         }
@@ -1102,5 +1143,278 @@ fn hide_and_show_unmaps_remaps_and_suppresses_frame_callbacks() -> Result<(), Bo
     ));
 
     h.finish()?;
+    Ok(())
+}
+
+#[test]
+fn rejects_out_of_range_and_skipped_client_new_ids_and_allows_recycled_ids(
+) -> Result<(), Box<dyn Error>> {
+    // 1. Out-of-range synthetic ID (0xF000_0001) rejected.
+    let mut h1 = TestHarness::start(DisplayPolicy::On, "id-vm", None)?;
+    h1.handshake()?;
+    h1.guest_send(&wl_req_get_registry(2))?;
+    let reg1 = h1.comp_recv(0)?;
+    assert_eq!((reg1.object_id, reg1.opcode), (1, 1));
+    h1.comp_send(wl_evt_global(2, 1, "wl_compositor", 5)?)?;
+    assert!(matches!(
+        h1.guest_recv()?,
+        HostToGuest::WlMessage {
+            object_id: 2,
+            opcode: 0,
+            ..
+        }
+    ));
+    h1.guest_send(&wl_req_bind(2, 1, "wl_compositor", 5, 0xF000_0001)?)?;
+    assert!(matches!(
+        h1.finish_expecting_error(),
+        Err(ProxyError::InvalidNewObjectId { id: 0xF000_0001 })
+    ));
+
+    // 2. Skipped sequential ID (next expected is 3, guest sends 5) rejected.
+    let mut h2 = TestHarness::start(DisplayPolicy::On, "id-vm", None)?;
+    h2.handshake()?;
+    h2.guest_send(&wl_req_get_registry(2))?;
+    let reg2 = h2.comp_recv(0)?;
+    assert_eq!((reg2.object_id, reg2.opcode), (1, 1));
+    h2.comp_send(wl_evt_global(2, 1, "wl_compositor", 5)?)?;
+    assert!(matches!(
+        h2.guest_recv()?,
+        HostToGuest::WlMessage {
+            object_id: 2,
+            opcode: 0,
+            ..
+        }
+    ));
+    h2.guest_send(&wl_req_bind(2, 1, "wl_compositor", 5, 5)?)?;
+    assert!(matches!(
+        h2.finish_expecting_error(),
+        Err(ProxyError::InvalidNewObjectId { id: 5 })
+    ));
+
+    // 3. Recycled ID after wl_display.delete_id is accepted.
+    let mut h3 = TestHarness::start(DisplayPolicy::On, "id-vm", None)?;
+    h3.handshake()?;
+    h3.guest_send(&wl_req_get_registry(2))?;
+    let reg3 = h3.comp_recv(0)?;
+    assert_eq!((reg3.object_id, reg3.opcode), (1, 1));
+    let mut sync_args = ArgWriter::new();
+    sync_args.write_u32(3);
+    h3.guest_send(&GuestToHost::WlMessage {
+        object_id: 1,
+        opcode: 0,
+        payload: sync_args.into_bytes(),
+    })?;
+    let sync = h3.comp_recv(0)?;
+    assert_eq!((sync.object_id, sync.opcode), (1, 0));
+
+    let mut del_args = ArgWriter::new();
+    del_args.write_u32(3);
+    h3.comp_send(WireMessage {
+        object_id: 1,
+        opcode: 1,
+        payload: del_args.into_bytes(),
+        fds: Vec::new(),
+    })?;
+    assert_eq!(
+        h3.guest_recv()?,
+        HostToGuest::WlMessage {
+            object_id: 1,
+            opcode: 1,
+            payload: 3u32.to_ne_bytes().to_vec(),
+        }
+    );
+
+    // Reusing freed ID 3 succeeds.
+    let mut sync2_args = ArgWriter::new();
+    sync2_args.write_u32(3);
+    h3.guest_send(&GuestToHost::WlMessage {
+        object_id: 1,
+        opcode: 0,
+        payload: sync2_args.into_bytes(),
+    })?;
+    let sync2 = h3.comp_recv(0)?;
+    assert_eq!((sync2.object_id, sync2.opcode), (1, 0));
+    h3.finish()?;
+    Ok(())
+}
+
+#[test]
+fn surfaces_wl_display_error_as_compositor_error() -> Result<(), Box<dyn Error>> {
+    let mut h = TestHarness::start(DisplayPolicy::On, "err-vm", None)?;
+    setup_toplevel_and_buffer(&mut h)?;
+
+    // Host compositor sends wl_display.error on xdg_surface#7 (code 3: unconfigured_buffer).
+    let mut err_args = ArgWriter::new();
+    err_args.write_u32(7);
+    err_args.write_u32(3);
+    err_args.write_string("xdg_surface has never been configured")?;
+    h.comp_send(WireMessage {
+        object_id: 1,
+        opcode: 0,
+        payload: err_args.into_bytes(),
+        fds: Vec::new(),
+    })?;
+
+    // Guest receives the forwarded wl_display.error event before proxy exits.
+    let guest_evt = h.guest_recv()?;
+    assert!(matches!(
+        guest_evt,
+        HostToGuest::WlMessage {
+            object_id: 1,
+            opcode: 0,
+            ..
+        }
+    ));
+
+    let proxy_res = h.finish_expecting_error();
+    match proxy_res {
+        Err(ProxyError::CompositorError {
+            object_id: 7,
+            interface: Some(Interface::XdgSurface),
+            code: 3,
+            message,
+        }) => assert_eq!(message, "xdg_surface has never been configured"),
+        other => return Err(format!("expected CompositorError, got {other:?}").into()),
+    }
+
+    let (client_fd, server_fd) = seqpacket_pair()?;
+    let mut h2 = TestHarness::start(
+        DisplayPolicy::On,
+        "err-close-vm",
+        Some(RedeemClient::from_fd(client_fd)),
+    )?;
+    h2.handshake()?;
+    h2.guest_send(&wl_req_get_registry(2))?;
+    let reg = h2.comp_recv(0)?;
+    assert_eq!((reg.object_id, reg.opcode), (1, 1));
+    h2.comp_send(wl_evt_global(2, 1, "wp_linux_drm_syncobj_manager_v1", 1)?)?;
+    let global = h2.guest_recv()?;
+    assert!(matches!(
+        global,
+        HostToGuest::WlMessage {
+            object_id: 2,
+            opcode: 0,
+            ..
+        }
+    ));
+    h2.guest_send(&wl_req_bind(2, 1, "wp_linux_drm_syncobj_manager_v1", 1, 3)?)?;
+    let bind = h2.comp_recv(0)?;
+    assert_eq!((bind.object_id, bind.opcode), (2, 0));
+
+    h2.guest_send(&GuestToHost::SyncobjImportTimeline {
+        manager_id: 3,
+        timeline_id: 4,
+        token: DisplayToken([0xCC; 16]),
+    })?;
+    let redeem_req = recv_redeem_req(server_fd.as_fd())?;
+    assert_eq!(redeem_req[0], REDEEM_VER);
+    assert_eq!(redeem_req[1], 2);
+
+    let mut err2 = ArgWriter::new();
+    err2.write_u32(3);
+    err2.write_u32(1);
+    err2.write_string("syncobj manager failed")?;
+    h2.comp_send(WireMessage {
+        object_id: 1,
+        opcode: 0,
+        payload: err2.into_bytes(),
+        fds: Vec::new(),
+    })?;
+    h2.close_compositor();
+
+    let syncobj_fd = make_memfd_with(b"syncobj-fd")?;
+    send_redeem_reply(server_fd.as_fd(), 0, 0, Some(syncobj_fd.as_fd()))?;
+
+    let guest_evt2 = h2.guest_recv()?;
+    assert!(matches!(
+        guest_evt2,
+        HostToGuest::WlMessage {
+            object_id: 1,
+            opcode: 0,
+            ..
+        }
+    ));
+
+    let proxy_res2 = h2.finish_expecting_error();
+    match proxy_res2 {
+        Err(ProxyError::CompositorError {
+            object_id: 3,
+            interface: Some(Interface::WpLinuxDrmSyncobjManagerV1),
+            code: 1,
+            message,
+        }) => assert_eq!(message, "syncobj manager failed"),
+        other => return Err(format!("expected CompositorError after close, got {other:?}").into()),
+    }
+    Ok(())
+}
+
+fn setup_shm_pool_and_offset_buffer(h: &mut TestHarness) -> Result<(), Box<dyn Error>> {
+    h.handshake()?;
+    h.guest_send(&wl_req_get_registry(2))?;
+    let reg = h.comp_recv(0)?;
+    assert_eq!((reg.object_id, reg.opcode), (1, 1));
+    h.comp_send(wl_evt_global(2, 1, "wl_shm", 2)?)?;
+    assert!(matches!(
+        h.guest_recv()?,
+        HostToGuest::WlMessage {
+            object_id: 2,
+            opcode: 0,
+            ..
+        }
+    ));
+    h.guest_send(&wl_req_bind(2, 1, "wl_shm", 2, 3)?)?;
+    let bind = h.comp_recv(0)?;
+    assert_eq!((bind.object_id, bind.opcode), (2, 0));
+
+    // Create 128-byte pool (id=4) and buffer (id=5) spanning [32, 96) inside the pool.
+    h.guest_send(&GuestToHost::ShmCreatePool {
+        shm_id: 3,
+        pool_id: 4,
+        size: 128,
+    })?;
+    let pool_msg = h.comp_recv(1)?;
+    assert_eq!((pool_msg.object_id, pool_msg.opcode), (3, 0));
+
+    let mut cb = ArgWriter::new();
+    for val in [5i32, 32, 4, 4, 16, 0] {
+        cb.write_i32(val);
+    }
+    h.guest_send(&GuestToHost::WlMessage {
+        object_id: 4,
+        opcode: 0,
+        payload: cb.into_bytes(),
+    })?;
+    let cb_msg = h.comp_recv(0)?;
+    assert_eq!((cb_msg.object_id, cb_msg.opcode), (4, 0));
+    Ok(())
+}
+
+#[test]
+fn rejects_shm_buffer_write_outside_buffer_slice_within_pool() -> Result<(), Box<dyn Error>> {
+    // (a) Write starting before buffer.offset (16 < 32), even though [16, 32) is inside pool [0, 128).
+    let mut h_before = TestHarness::start(DisplayPolicy::On, "shm-oob-before", None)?;
+    setup_shm_pool_and_offset_buffer(&mut h_before)?;
+    h_before.guest_send(&GuestToHost::ShmBufferWrite {
+        buffer_id: 5,
+        offset: 16,
+        bytes: vec![0xAA; 16],
+    })?;
+    assert!(matches!(
+        h_before.finish_expecting_error(),
+        Err(ProxyError::ShmWriteOutOfBounds)
+    ));
+
+    // (b) Write extending past buffer.offset + byte_len (80 + 32 = 112 > 96), even though [80, 112) is inside pool [0, 128).
+    let mut h_after = TestHarness::start(DisplayPolicy::On, "shm-oob-after", None)?;
+    setup_shm_pool_and_offset_buffer(&mut h_after)?;
+    h_after.guest_send(&GuestToHost::ShmBufferWrite {
+        buffer_id: 5,
+        offset: 80,
+        bytes: vec![0xBB; 32],
+    })?;
+    assert!(matches!(
+        h_after.finish_expecting_error(),
+        Err(ProxyError::ShmWriteOutOfBounds)
+    ));
     Ok(())
 }

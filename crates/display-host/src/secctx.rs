@@ -18,10 +18,14 @@ use isolated_vm_display_wire::{FlushStatus, ReadStatus};
 use rustix::event::{poll, PollFd, PollFlags};
 use rustix::fs::{fchmod, Mode};
 use rustix::io::Errno;
-use rustix::net::{bind, listen, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+use rustix::net::{
+    bind, listen, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
+};
 use rustix::pipe::{pipe_with, PipeFlags};
+use vm_log::log;
 
 use crate::seqpacket::{remove_stale_socket, SeqpacketError};
+use crate::shutdown_unix_stream_cleanly;
 
 const WL_DISPLAY_ID: u32 = 1;
 const WL_REGISTRY_ID: u32 = 2;
@@ -192,6 +196,7 @@ pub fn establish(
     })?;
 
     let Some((global_name, bind_version)) = manager_global else {
+        shutdown_unix_stream_cleanly(stream.as_fd());
         return Ok(None);
     };
 
@@ -227,11 +232,19 @@ pub fn establish(
         },
     );
     if let Err(err) = setup_result {
-        let remove_res = fs::remove_file(listener_path);
-        drop(remove_res);
+        shutdown_unix_stream_cleanly(stream.as_fd());
+        if let Err(remove_err) = fs::remove_file(listener_path) {
+            if remove_err.kind() != io::ErrorKind::NotFound {
+                log!(
+                    "display-host: failed to remove security-context listener {}: {remove_err}",
+                    listener_path.display()
+                );
+            }
+        }
         return Err(err);
     }
 
+    shutdown_unix_stream_cleanly(stream.as_fd());
     Ok(Some(SecurityContext {
         listener_path: listener_path.to_path_buf(),
         close_tx: Some(close_tx),

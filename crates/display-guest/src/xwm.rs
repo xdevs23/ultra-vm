@@ -32,6 +32,7 @@ const OP_SET_INPUT_FOCUS: u8 = 42;
 const EV_CREATE_NOTIFY: u8 = 16;
 const EV_DESTROY_NOTIFY: u8 = 17;
 const EV_UNMAP_NOTIFY: u8 = 18;
+const EV_MAP_NOTIFY: u8 = 19;
 const EV_MAP_REQUEST: u8 = 20;
 const EV_CONFIGURE_REQUEST: u8 = 23;
 const EV_PROPERTY_NOTIFY: u8 = 28;
@@ -368,8 +369,8 @@ struct X11Window {
     wm_name: String,
     app_id: String,
     wl_surface_id: Option<u32>,
+    attached_wl_surface_id: Option<u32>,
     mapped: bool,
-    surface_attached: bool,
 }
 
 impl X11Window {
@@ -917,7 +918,7 @@ impl Xwm {
             }
         }
 
-        if win.surface_attached {
+        if win.attached_wl_surface_id.is_some() && !win.override_redirect {
             let sent = self.bridge.tx.send(XwmToBridge::UpdateMetadata {
                 x11_window: pending.window,
                 title: win.effective_title().to_owned(),
@@ -935,6 +936,7 @@ impl Xwm {
             EV_CREATE_NOTIFY => self.handle_create_notify(packet),
             EV_DESTROY_NOTIFY => self.handle_destroy_notify(packet),
             EV_UNMAP_NOTIFY => self.handle_unmap_notify(packet),
+            EV_MAP_NOTIFY => self.handle_map_notify(packet),
             EV_MAP_REQUEST => return self.handle_map_request(packet),
             EV_CONFIGURE_REQUEST => self.handle_configure_request(packet),
             EV_PROPERTY_NOTIFY => self.handle_property_notify(packet),
@@ -967,7 +969,7 @@ impl Xwm {
     fn handle_destroy_notify(&mut self, packet: &[u8]) {
         let window = read_u32_le(packet, 8);
         if let Some(removed) = self.windows.remove(&window) {
-            if removed.surface_attached {
+            if removed.attached_wl_surface_id.is_some() && !removed.override_redirect {
                 let sent = self
                     .bridge
                     .tx
@@ -983,8 +985,9 @@ impl Xwm {
         let window = read_u32_le(packet, 8);
         if let Some(win) = self.windows.get_mut(&window) {
             win.mapped = false;
-            if win.surface_attached {
-                win.surface_attached = false;
+            win.wl_surface_id = None;
+            let was_attached = win.attached_wl_surface_id.take().is_some();
+            if was_attached && !win.override_redirect {
                 let sent = self
                     .bridge
                     .tx
@@ -996,23 +999,19 @@ impl Xwm {
         }
     }
 
+    fn handle_map_notify(&mut self, packet: &[u8]) {
+        let window = read_u32_le(packet, 8);
+        let override_redirect = packet[12] != 0;
+        let win = self.windows.entry(window).or_default();
+        win.mapped = true;
+        win.override_redirect = override_redirect;
+        self.try_attach_surface(window);
+    }
+
     fn handle_map_request(&mut self, packet: &[u8]) -> Result<(), XwmError> {
         let window = read_u32_le(packet, 8);
         let win = self.windows.entry(window).or_default();
         win.mapped = true;
-        let maybe_attach = match (win.wl_surface_id, win.surface_attached) {
-            (Some(wl_surface_id), false) if !win.override_redirect && wl_surface_id != 0 => {
-                win.surface_attached = true;
-                Some(XwmToBridge::AttachSurface {
-                    x11_window: window,
-                    wl_surface_id,
-                    title: win.effective_title().to_owned(),
-                    app_id: win.app_id.clone(),
-                    override_redirect: false,
-                })
-            }
-            _ => None,
-        };
 
         self.send_map_window(window);
         let mut wm_state_bytes = [0u8; 8];
@@ -1030,12 +1029,7 @@ impl Xwm {
         self.send_get_property(window, self.atoms.wm_class, PropertyKind::WmClass);
         self.send_set_input_focus(window);
 
-        if let Some(attach_msg) = maybe_attach {
-            let sent = self.bridge.tx.send(attach_msg);
-            if !sent {
-                vm_log::log!("xwm bridge channel closed during MapRequest attach");
-            }
-        }
+        self.try_attach_surface(window);
         Ok(())
     }
 
@@ -1116,21 +1110,43 @@ impl Xwm {
         if msg_type == self.atoms.wl_surface_id && format == 32 {
             let wl_surface_id = read_u32_le(packet, 12);
             let win = self.windows.entry(window).or_default();
-            win.wl_surface_id = Some(wl_surface_id);
-            if !win.override_redirect && wl_surface_id != 0 && !win.surface_attached {
-                win.surface_attached = true;
-                let msg = XwmToBridge::AttachSurface {
+            win.wl_surface_id = (wl_surface_id != 0).then_some(wl_surface_id);
+            self.try_attach_surface(window);
+        }
+    }
+
+    fn try_attach_surface(&mut self, window: u32) {
+        let attach_msg = {
+            let Some(win) = self.windows.get_mut(&window) else {
+                return;
+            };
+            let Some(wl_surface_id) = win.wl_surface_id else {
+                return;
+            };
+            if wl_surface_id == 0 || win.attached_wl_surface_id == Some(wl_surface_id) {
+                return;
+            }
+            win.attached_wl_surface_id = Some(wl_surface_id);
+            if win.override_redirect {
+                XwmToBridge::AttachSurface {
+                    x11_window: window,
+                    wl_surface_id,
+                    title: String::new(),
+                    app_id: String::new(),
+                    override_redirect: true,
+                }
+            } else {
+                XwmToBridge::AttachSurface {
                     x11_window: window,
                     wl_surface_id,
                     title: win.effective_title().to_owned(),
                     app_id: win.app_id.clone(),
                     override_redirect: false,
-                };
-                let sent = self.bridge.tx.send(msg);
-                if !sent {
-                    vm_log::log!("xwm bridge channel closed on WL_SURFACE_ID");
                 }
             }
+        };
+        if !self.bridge.tx.send(attach_msg) {
+            vm_log::log!("xwm bridge channel closed while attaching window {window}");
         }
     }
 
@@ -1327,7 +1343,8 @@ mod tests {
         read_u16_le, read_u32_le, round_up_4, xwm_channel_pair, BridgeToXwm, Xwm, XwmToBridge,
         ATOM_NAMES, CONFIG_HEIGHT, CONFIG_WIDTH, CW_EVENT_MASK, EVENT_PROPERTY_CHANGE,
         EVENT_SUBSTRUCTURE_NOTIFY, EVENT_SUBSTRUCTURE_REDIRECT, EV_CLIENT_MESSAGE,
-        EV_CREATE_NOTIFY, EV_MAP_REQUEST, OP_CHANGE_PROPERTY, OP_CHANGE_WINDOW_ATTRIBUTES,
+        EV_CREATE_NOTIFY, EV_MAP_NOTIFY, EV_MAP_REQUEST, OP_CHANGE_PROPERTY,
+        OP_CHANGE_WINDOW_ATTRIBUTES,
         OP_CONFIGURE_WINDOW, OP_CREATE_WINDOW, OP_GET_PROPERTY, OP_INTERN_ATOM, OP_MAP_WINDOW,
         OP_SEND_EVENT, OP_SET_INPUT_FOCUS,
     };
@@ -1566,6 +1583,90 @@ mod tests {
         drop(server_sock);
         let thread_res = xwm_thread.join().map_err(|_| "xwm thread panicked")?;
         assert!(thread_res.is_ok(), "xwm error: {thread_res:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn xwm_emits_deduplicated_override_redirect_attach_surface() -> Result<(), Box<dyn Error>> {
+        let (xwm_sock, mut server_sock) = UnixStream::pair()?;
+        let (bridge_ch, xwm_handle) = xwm_channel_pair()?;
+
+        let xwm_thread = thread::spawn(move || -> Result<(), String> {
+            let mut xwm =
+                Xwm::connect(OwnedFd::from(xwm_sock), xwm_handle).map_err(|e| e.to_string())?;
+            xwm.run().map_err(|e| e.to_string())
+        });
+
+        let root_win = 0x0000_00AAu32;
+        let (atoms, seq) = run_mock_x11_startup(&mut server_sock, root_win)?;
+        assert!(seq > 0);
+        let wl_surface_atom = *atoms
+            .get("WL_SURFACE_ID")
+            .ok_or("missing WL_SURFACE_ID atom")?;
+
+        // Window 1: CreateNotify(OR) -> MapNotify(OR) -> WL_SURFACE_ID -> duplicate WL_SURFACE_ID & MapNotify.
+        let menu_win = 0x0040_0010u32;
+        let mut create_ev = [0u8; 32];
+        create_ev[0] = EV_CREATE_NOTIFY;
+        create_ev[4..8].copy_from_slice(&root_win.to_le_bytes());
+        create_ev[8..12].copy_from_slice(&menu_win.to_le_bytes());
+        create_ev[16..18].copy_from_slice(&200u16.to_le_bytes());
+        create_ev[18..20].copy_from_slice(&120u16.to_le_bytes());
+        create_ev[22] = 1; // override_redirect = true
+        server_sock.write_all(&create_ev)?;
+
+        let mut map_ev = [0u8; 32];
+        map_ev[0] = EV_MAP_NOTIFY;
+        map_ev[4..8].copy_from_slice(&root_win.to_le_bytes());
+        map_ev[8..12].copy_from_slice(&menu_win.to_le_bytes());
+        map_ev[12] = 1; // override_redirect = true
+        server_sock.write_all(&map_ev)?;
+
+        let mut cm = [0u8; 32];
+        cm[0] = EV_CLIENT_MESSAGE;
+        cm[1] = 32;
+        cm[4..8].copy_from_slice(&menu_win.to_le_bytes());
+        cm[8..12].copy_from_slice(&wl_surface_atom.to_le_bytes());
+        cm[12..16].copy_from_slice(&99u32.to_le_bytes());
+        server_sock.write_all(&cm)?;
+        // Repeat identical WL_SURFACE_ID and MapNotify; must be deduplicated.
+        server_sock.write_all(&cm)?;
+        server_sock.write_all(&map_ev)?;
+
+        // Window 2: CreateNotify(OR) -> WL_SURFACE_ID -> MapNotify(OR) (reverse event ordering).
+        let tooltip_win = 0x0040_0011u32;
+        create_ev[8..12].copy_from_slice(&tooltip_win.to_le_bytes());
+        server_sock.write_all(&create_ev)?;
+        cm[4..8].copy_from_slice(&tooltip_win.to_le_bytes());
+        cm[12..16].copy_from_slice(&100u32.to_le_bytes());
+        server_sock.write_all(&cm)?;
+        map_ev[8..12].copy_from_slice(&tooltip_win.to_le_bytes());
+        server_sock.write_all(&map_ev)?;
+
+        drop(server_sock);
+        let thread_res = xwm_thread.join().map_err(|_| "xwm thread panicked")?;
+        assert!(thread_res.is_ok(), "xwm error: {thread_res:?}");
+
+        let (msgs, _) = bridge_ch.rx.drain();
+        assert_eq!(
+            msgs,
+            vec![
+                XwmToBridge::AttachSurface {
+                    x11_window: menu_win,
+                    wl_surface_id: 99,
+                    title: String::new(),
+                    app_id: String::new(),
+                    override_redirect: true,
+                },
+                XwmToBridge::AttachSurface {
+                    x11_window: tooltip_win,
+                    wl_surface_id: 100,
+                    title: String::new(),
+                    app_id: String::new(),
+                    override_redirect: true,
+                },
+            ]
+        );
         Ok(())
     }
 }

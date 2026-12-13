@@ -6,10 +6,12 @@
 
 use std::env;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -19,11 +21,18 @@ use std::thread;
 
 use isolated_vm_display_guest::bridge::Bridge;
 use isolated_vm_display_guest::ioctl::{DisplayExporter, KernelDisplayExporter};
-use isolated_vm_display_guest::xwayland::{run_xwayland_watcher, HostEndpoint};
+use isolated_vm_display_guest::xwayland::{
+    bind_x11_listener, run_xwayland_watcher, HostEndpoint, X11_SOCKET_DIR,
+};
+use rustix::net::{
+    sendto, socket_with, AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
+};
 
 const DEFAULT_WAYLAND_SOCKET: &str = "/run/user/0/wayland-0";
 const DEFAULT_PORT_FILE: &str = "/run/isolated-vm-host/display-port";
 const DISPLAY_PORT_ENV: &str = "ISOLATED_VM_DISPLAY_PORT";
+const NOTIFY_SOCKET_ENV: &str = "NOTIFY_SOCKET";
+const SYSTEMD_READY_PAYLOAD: &[u8] = b"READY=1\n";
 
 #[derive(Debug)]
 struct CliConfig {
@@ -208,39 +217,102 @@ fn is_executable_file(path: &Path) -> bool {
     meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
 }
 
+fn notify_ready_to_socket(notify_socket: &OsStr) -> io::Result<()> {
+    let bytes = notify_socket.as_bytes();
+    let addr = if let Some(abstract_name) = bytes.strip_prefix(b"@") {
+        SocketAddrUnix::new_abstract_name(abstract_name).map_err(io::Error::from)?
+    } else {
+        SocketAddrUnix::new(bytes).map_err(io::Error::from)?
+    };
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(io::Error::from)?;
+    let sent = sendto(&sock, SYSTEMD_READY_PAYLOAD, SendFlags::NOSIGNAL, &addr)
+        .map_err(io::Error::from)?;
+    if sent != SYSTEMD_READY_PAYLOAD.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "incomplete write to systemd notify socket",
+        ));
+    }
+    Ok(())
+}
+
+fn notify_systemd_ready() {
+    let Some(notify_socket) = env::var_os(NOTIFY_SOCKET_ENV) else {
+        return;
+    };
+    if notify_socket.is_empty() {
+        return;
+    }
+    if let Err(err) = notify_ready_to_socket(&notify_socket) {
+        vm_log::log!("WARNING: failed to notify systemd readiness: {err}");
+    }
+}
+
+fn log_error_chain(prefix: &str, err: &dyn Error) {
+    vm_log::log!("{prefix}: {err}");
+    let mut source = err.source();
+    while let Some(cause) = source {
+        vm_log::log!("  caused by: {cause}");
+        source = cause.source();
+    }
+}
+
 fn run_daemon(config: CliConfig) -> Result<(), DaemonError> {
     let listener = bind_wayland_listener(&config.wayland_socket)?;
+
+    let x11_listener = match config.xwayland_bin {
+        Some(xwayland_bin) if is_executable_file(&xwayland_bin) => {
+            match bind_x11_listener(Path::new(X11_SOCKET_DIR), config.x11_display) {
+                Ok((listen_fd, sock_path)) => Some((xwayland_bin, listen_fd, sock_path)),
+                Err(err) => {
+                    log_error_chain("failed to bind Xwayland X11 listening socket", &err);
+                    None
+                }
+            }
+        }
+        Some(xwayland_bin) => {
+            vm_log::log!(
+                "skipping Xwayland watcher: {} is not an executable file",
+                xwayland_bin.display()
+            );
+            None
+        }
+        None => None,
+    };
+
+    notify_systemd_ready();
     vm_log::log!(
         "isolated-vm-display-guest listening on {}",
         config.wayland_socket.display()
     );
 
     let spawn_lock = Arc::new(Mutex::new(()));
-    if let Some(xwayland_bin) = config.xwayland_bin {
-        if is_executable_file(&xwayland_bin) {
-            let watcher_endpoint = config.endpoint.clone();
-            let watcher_lock = Arc::clone(&spawn_lock);
-            let display_num = config.x11_display;
-            let watcher_res = thread::Builder::new()
-                .name(String::from("xwayland-watcher"))
-                .spawn(move || {
-                    if let Err(err) = run_xwayland_watcher(
-                        &xwayland_bin,
-                        display_num,
-                        &watcher_endpoint,
-                        &watcher_lock,
-                    ) {
-                        vm_log::log!("Xwayland watcher stopped: {err}");
-                    }
-                });
-            if let Err(err) = watcher_res {
-                vm_log::log!("failed to spawn Xwayland watcher thread: {err}");
-            }
-        } else {
-            vm_log::log!(
-                "skipping Xwayland watcher: {} is not an executable file",
-                xwayland_bin.display()
-            );
+    if let Some((xwayland_bin, listen_fd, sock_path)) = x11_listener {
+        let watcher_endpoint = config.endpoint.clone();
+        let watcher_lock = Arc::clone(&spawn_lock);
+        let display_num = config.x11_display;
+        let watcher_res = thread::Builder::new()
+            .name(String::from("xwayland-watcher"))
+            .spawn(move || {
+                if let Err(err) = run_xwayland_watcher(
+                    &xwayland_bin,
+                    display_num,
+                    &listen_fd,
+                    &sock_path,
+                    &watcher_endpoint,
+                    &watcher_lock,
+                ) {
+                    vm_log::log!("Xwayland watcher stopped: {err}");
+                }
+            });
+        if let Err(err) = watcher_res {
+            vm_log::log!("failed to spawn Xwayland watcher thread: {err}");
         }
     }
 
@@ -271,10 +343,10 @@ fn run_daemon(config: CliConfig) -> Result<(), DaemonError> {
                 match Bridge::new(OwnedFd::from(client_stream), host_fd, exporter, None) {
                     Ok(mut bridge) => {
                         if let Err(err) = bridge.run() {
-                            vm_log::log!("Wayland client bridge ended with error: {err}");
+                            log_error_chain("Wayland client bridge ended with error", &err);
                         }
                     }
-                    Err(err) => vm_log::log!("failed to initialize Wayland client bridge: {err}"),
+                    Err(err) => log_error_chain("failed to initialize Wayland client bridge", &err),
                 }
             });
         if let Err(err) = spawn_result {
@@ -297,4 +369,59 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::net::UnixDatagram;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use rustix::net::{bind, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+    use super::{notify_ready_to_socket, SYSTEMD_READY_PAYLOAD};
+
+    #[test]
+    fn notify_ready_to_socket_delivers_ready_payload() -> Result<(), Box<dyn Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let pid = std::process::id();
+        let sock_path = std::env::temp_dir().join(format!("ivm-notify-test-{pid}-{nanos}.sock"));
+        let receiver = UnixDatagram::bind(&sock_path)?;
+
+        let send_result = notify_ready_to_socket(sock_path.as_os_str());
+        let mut buf = [0_u8; 64];
+        let recv_result = receiver.recv(&mut buf);
+        fs::remove_file(&sock_path)?;
+
+        send_result?;
+        let n = recv_result?;
+        assert_eq!(&buf[..n], SYSTEMD_READY_PAYLOAD);
+        Ok(())
+    }
+
+    #[test]
+    fn notify_ready_to_socket_delivers_to_abstract_socket() -> Result<(), Box<dyn Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let pid = std::process::id();
+        let abstract_name = format!("ivm-notify-abstract-{pid}-{nanos}");
+        let addr = SocketAddrUnix::new_abstract_name(abstract_name.as_bytes())?;
+        let receiver_fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        bind(&receiver_fd, &addr)?;
+        let receiver = UnixDatagram::from(receiver_fd);
+
+        let env_value = OsString::from(format!("@{abstract_name}"));
+        notify_ready_to_socket(&env_value)?;
+
+        let mut buf = [0_u8; 64];
+        let n = receiver.recv(&mut buf)?;
+        assert_eq!(&buf[..n], SYSTEMD_READY_PAYLOAD);
+        Ok(())
+    }
 }

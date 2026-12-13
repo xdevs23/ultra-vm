@@ -177,6 +177,8 @@ pub struct DrmSyncobjHandle {
     pub fd: i32,
     /// Explicit structure padding (must be 0).
     pub pad: u32,
+    /// Timeline point (must be 0 when timeline flag is unset).
+    pub point: u64,
 }
 
 /// Linux `struct drm_syncobj_destroy` for [`DRM_IOCTL_SYNCOBJ_DESTROY`].
@@ -203,7 +205,7 @@ pub const IOCTL_WAIT_RELEASE: u32 = iow::<WaitRelease>(DISPLAY_IOCTL_MAGIC, 0x05
 pub const IOCTL_RELEASE: u32 = iow::<Release>(DISPLAY_IOCTL_MAGIC, 0x06);
 
 /// Imports a DRM syncobj file descriptor into a DRM render node handle.
-pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u32 = iowr::<DrmSyncobjHandle>(DRM_IOCTL_MAGIC, 0xD5);
+pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u32 = iowr::<DrmSyncobjHandle>(DRM_IOCTL_MAGIC, 0xC2);
 /// Destroys a DRM syncobj handle on a DRM render node.
 pub const DRM_IOCTL_SYNCOBJ_DESTROY: u32 = iowr::<DrmSyncobjDestroy>(DRM_IOCTL_MAGIC, 0xC0);
 
@@ -238,10 +240,10 @@ const _: () = {
     assert!(ioc_size(IOCTL_RELEASE) == 16);
     assert!(ioc_nr(IOCTL_RELEASE) == 0x06);
 
-    assert!(size_of::<DrmSyncobjHandle>() == 16);
-    assert!(align_of::<DrmSyncobjHandle>() == 4);
-    assert!(ioc_size(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE) == 16);
-    assert!(ioc_nr(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE) == 0xD5);
+    assert!(size_of::<DrmSyncobjHandle>() == 24);
+    assert!(align_of::<DrmSyncobjHandle>() == 8);
+    assert!(ioc_size(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE) == 24);
+    assert!(ioc_nr(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE) == 0xC2);
 
     assert!(size_of::<DrmSyncobjDestroy>() == 8);
     assert!(align_of::<DrmSyncobjDestroy>() == 4);
@@ -482,6 +484,7 @@ impl DisplayExporter for KernelDisplayExporter {
             flags: 0,
             fd: syncobj_fd.as_raw_fd(),
             pad: 0,
+            point: 0,
         };
         ioctl_mut(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &mut import_req)
             .map_err(ExportError::ImportSyncobjHandle)?;
@@ -742,13 +745,13 @@ mod tests {
         }
 
         // Linux DRM syncobj uAPI bit-patterns on x86_64/aarch64.
-        assert_eq!(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, 0xC010_64D5);
+        assert_eq!(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, 0xC018_64C2);
         assert_eq!(ioc_dir(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE), IOC_READ | IOC_WRITE);
         assert_eq!(
             ioc_type(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE),
             u32::from(DRM_IOCTL_MAGIC)
         );
-        assert_eq!(ioc_nr(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE), 0xD5);
+        assert_eq!(ioc_nr(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE), 0xC2);
         assert_eq!(
             ioc_size(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE),
             size_of::<DrmSyncobjHandle>()

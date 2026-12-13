@@ -8,6 +8,8 @@ use std::fmt;
 use std::hash::Hash;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use isolated_vm_display_wire::broker_control::{
     encode_line, BrokerControlError, BrokerToHost, HostToBroker, LineReader,
@@ -21,20 +23,25 @@ use isolated_vm_display_wire::wayland::schema::{
     self, allowed_global, Direction, InspectedMessage, Interface, SchemaError,
 };
 use isolated_vm_display_wire::wayland::wire::{
-    ArgReader, ArgWriter, WireError, WireMessage, WireReader, WireWriter,
+    ArgReader, ArgWriter, WireError, WireMessage, WireReader, WireWriter, SERVER_ID_START,
+    WL_MAP_MAX_OBJECTS,
 };
 use isolated_vm_display_wire::{FlushStatus, ReadStatus};
 use rustix::event::{poll, PollFd, PollFlags};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, ftruncate, memfd_create, MemfdFlags, OFlags};
 use rustix::io::{pread, pwrite, read, write, Errno};
+use vm_log::log;
 
 use crate::sanitize::{format_default_title, format_window_title, sanitize_wayland_text};
+use crate::{duration_to_timespec, shutdown_unix_stream_cleanly};
+
+const FINAL_VSOCK_DRAIN_DEADLINE: Duration = Duration::from_millis(250);
 
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FORMAT_TABLE_BYTES: usize = 16 * 1024 * 1024;
-const SERVER_ID_START: u32 = 0xFF00_0000;
 
 const WL_DISPLAY_ID: u32 = 1;
+const WL_DISPLAY_EVT_ERROR: u16 = 0;
 const WL_DISPLAY_EVT_DELETE_ID: u16 = 1;
 
 const WL_REGISTRY_REQ_BIND: u16 = 0;
@@ -155,7 +162,7 @@ pub enum ProxyError {
     },
     /// `wl_shm_pool.create_buffer` parameters were non-positive or overflowed the pool bounds.
     InvalidShmBufferBounds,
-    /// `ShmPoolWrite` offset + length exceeded the backing memfd size.
+    /// `ShmBufferWrite` offset + length exceeded the backing `wl_buffer` bounds.
     ShmWriteOutOfBounds,
     /// Guest used `dmabuf` or `syncobj` frames without an active GPU redeem bridge.
     GpuRedeemUnavailable,
@@ -187,6 +194,17 @@ pub enum ProxyError {
         interface: Interface,
         /// Event opcode.
         opcode: u16,
+    },
+    /// Host Wayland compositor reported a fatal `wl_display.error`.
+    CompositorError {
+        /// Offending Wayland object ID.
+        object_id: u32,
+        /// Tracked interface for `object_id`, if known.
+        interface: Option<Interface>,
+        /// Interface-specific Wayland error code.
+        code: u32,
+        /// Diagnostic message sent by the host compositor.
+        message: String,
     },
 }
 
@@ -241,7 +259,7 @@ impl fmt::Display for ProxyError {
             Self::InvalidShmBufferBounds => {
                 f.write_str("wl_shm_pool.create_buffer exceeded pool bounds")
             }
-            Self::ShmWriteOutOfBounds => f.write_str("ShmPoolWrite exceeded pool bounds"),
+            Self::ShmWriteOutOfBounds => f.write_str("ShmBufferWrite exceeded buffer bounds"),
             Self::GpuRedeemUnavailable => {
                 f.write_str("dmabuf/syncobj requested without GPU redeem bridge")
             }
@@ -266,6 +284,21 @@ impl fmt::Display for ProxyError {
                 f,
                 "unhandled fd-bearing host Wayland event {interface} opcode {opcode}"
             ),
+            Self::CompositorError {
+                object_id,
+                interface,
+                code,
+                message,
+            } => match interface {
+                Some(iface) => write!(
+                    f,
+                    "host Wayland compositor error on {iface}#{object_id} (code {code}): {message}"
+                ),
+                None => write!(
+                    f,
+                    "host Wayland compositor error on object {object_id} (code {code}): {message}"
+                ),
+            },
         }
     }
 }
@@ -298,7 +331,8 @@ impl Error for ProxyError {
             | Self::InvalidDmabufDimensions
             | Self::FdPayloadTooLarge { .. }
             | Self::ShortFdRead { .. }
-            | Self::UnhandledHostFdEvent { .. } => None,
+            | Self::UnhandledHostFdEvent { .. }
+            | Self::CompositorError { .. } => None,
         }
     }
 }
@@ -312,8 +346,14 @@ struct ObjectEntry {
 
 #[derive(Debug)]
 struct ShmPoolState {
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
     size: i32,
+}
+
+struct ShmBufferState {
+    fd: Arc<OwnedFd>,
+    offset: u32,
+    byte_len: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -446,8 +486,11 @@ pub struct Proxy {
     queued_guest_frames: VecDeque<GuestToHost>,
 
     objects: HashMap<u32, ObjectEntry>,
+    next_client_id: u32,
+    freed_client_ids: HashSet<u32>,
     allowed_globals: HashMap<u32, (Interface, u32)>,
     shm_pools: HashMap<u32, ShmPoolState>,
+    shm_buffers: HashMap<u32, ShmBufferState>,
     dmabuf_params: HashMap<u32, Vec<DmabufPlane>>,
     surfaces: HashMap<u32, SurfaceState>,
     xdg_surfaces: HashMap<u32, u32>,
@@ -510,8 +553,11 @@ impl Proxy {
             visibility,
             queued_guest_frames: VecDeque::new(),
             objects,
+            next_client_id: 2,
+            freed_client_ids: HashSet::new(),
             allowed_globals: HashMap::new(),
             shm_pools: HashMap::new(),
+            shm_buffers: HashMap::new(),
             dmabuf_params: HashMap::new(),
             surfaces: HashMap::new(),
             xdg_surfaces: HashMap::new(),
@@ -532,9 +578,13 @@ impl Proxy {
         loop {
             self.flush_all()?;
             match self.phase {
-                SessionPhase::Done => return Ok(()),
+                SessionPhase::Done => {
+                    shutdown_unix_stream_cleanly(self.wayland.as_fd());
+                    return Ok(());
+                }
                 SessionPhase::DrainingRejection => {
                     if !self.vsock_writer.has_pending() {
+                        shutdown_unix_stream_cleanly(self.wayland.as_fd());
                         return Ok(());
                     }
                     self.poll_drain_rejection()?;
@@ -583,11 +633,7 @@ impl Proxy {
                 );
             }
             if ready_wayland.contains(PollFlags::OUT) && self.wayland_writer.has_pending() {
-                consume_flush(
-                    self.wayland_writer
-                        .flush(self.wayland.as_fd())
-                        .map_err(ProxyError::Wire)?,
-                );
+                self.flush_wayland()?;
             }
 
             if ready_vsock.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
@@ -646,11 +692,7 @@ impl Proxy {
             consume_flush(self.control_writer.flush(self.control.as_fd())?);
         }
         if self.wayland_writer.has_pending() {
-            consume_flush(
-                self.wayland_writer
-                    .flush(self.wayland.as_fd())
-                    .map_err(ProxyError::Wire)?,
-            );
+            self.flush_wayland()?;
         }
         if self.vsock_writer.has_pending() {
             consume_flush(
@@ -660,6 +702,80 @@ impl Proxy {
             );
         }
         Ok(())
+    }
+
+    fn flush_wayland(&mut self) -> Result<(), ProxyError> {
+        match self.wayland_writer.flush(self.wayland.as_fd()) {
+            Ok(status) => {
+                consume_flush(status);
+                Ok(())
+            }
+            Err(WireError::Io(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                match self.handle_wayland_readable() {
+                    Ok(()) => {}
+                    Err(drain_err @ ProxyError::CompositorError { .. }) => return Err(drain_err),
+                    Err(drain_err) => {
+                        log!(
+                            "display-host: failed draining compositor socket after write error: {drain_err}"
+                        );
+                    }
+                }
+                Err(ProxyError::Wire(WireError::Io(err)))
+            }
+            Err(err) => Err(ProxyError::Wire(err)),
+        }
+    }
+
+    fn send_final_vsock_message(&mut self, msg: &HostToGuest) {
+        if let Err(err) = self.vsock_writer.enqueue(msg) {
+            log!("display-host: failed to enqueue final guest message: {err}");
+            return;
+        }
+
+        let deadline = Instant::now() + FINAL_VSOCK_DRAIN_DEADLINE;
+        loop {
+            match self.vsock_writer.flush(self.vsock.as_fd()) {
+                Ok(FlushStatus::Drained) => return,
+                Ok(FlushStatus::WouldBlock) => {}
+                Err(err) => {
+                    log!("display-host: failed to flush final guest message: {err}");
+                    return;
+                }
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                log!("display-host: timed out draining final guest message");
+                return;
+            }
+
+            let timeout = duration_to_timespec(remaining);
+            let mut fds = [PollFd::new(&self.vsock, PollFlags::OUT)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => {
+                    log!("display-host: timed out draining final guest message");
+                    return;
+                }
+                Ok(_) => {
+                    if fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR) {
+                        return;
+                    }
+                }
+                Err(Errno::INTR) => {}
+                Err(err) => {
+                    log!(
+                        "display-host: poll failed while draining final guest message: {}",
+                        io::Error::from(err)
+                    );
+                    return;
+                }
+            }
+        }
     }
 
     fn poll_drain_rejection(&mut self) -> Result<(), ProxyError> {
@@ -880,14 +996,11 @@ impl Proxy {
             return match frame {
                 GuestToHost::Hello { protocol_version } => {
                     if protocol_version != PROTOCOL_VERSION {
-                        let enqueue_res = self.vsock_writer.enqueue(&HostToGuest::Rejected {
+                        self.send_final_vsock_message(&HostToGuest::Rejected {
                             reason: format!(
                                 "unsupported protocol version {protocol_version} (expected {PROTOCOL_VERSION})"
                             ),
                         });
-                        drop(enqueue_res);
-                        let flush_res = self.vsock_writer.flush(self.vsock.as_fd());
-                        drop(flush_res);
                         return Err(ProxyError::UnsupportedProtocolVersion {
                             got: protocol_version,
                             expected: PROTOCOL_VERSION,
@@ -939,11 +1052,11 @@ impl Proxy {
                 pool_id,
                 size,
             } => self.handle_shm_create_pool(shm_id, pool_id, size),
-            GuestToHost::ShmPoolWrite {
-                pool_id,
+            GuestToHost::ShmBufferWrite {
+                buffer_id,
                 offset,
                 bytes,
-            } => self.handle_shm_pool_write(pool_id, offset, &bytes),
+            } => self.handle_shm_buffer_write(buffer_id, offset, &bytes),
         }
     }
 
@@ -1020,7 +1133,7 @@ impl Proxy {
                 Ok(GuestAction::Forward(payload))
             }
             (Interface::WlShmPool, WL_SHM_POOL_REQ_CREATE_BUFFER) => {
-                self.validate_shm_create_buffer(object_id, &payload)?;
+                self.register_shm_buffer(object_id, &payload)?;
                 Ok(GuestAction::Forward(payload))
             }
             (
@@ -1259,45 +1372,49 @@ impl Proxy {
             })
             .map_err(ProxyError::Wire)?;
 
+        self.register_client_object(pool_id, Interface::WlShmPool, shm_entry.version)?;
         map_put(
-            &mut self.objects,
+            &mut self.shm_pools,
             pool_id,
-            ObjectEntry {
-                interface: Interface::WlShmPool,
-                version: shm_entry.version,
-                client_destroyed: false,
+            ShmPoolState {
+                fd: Arc::new(memfd),
+                size,
             },
         );
-        map_put(&mut self.shm_pools, pool_id, ShmPoolState { fd: memfd, size });
         Ok(())
     }
 
-    fn handle_shm_pool_write(
+    fn handle_shm_buffer_write(
         &self,
-        pool_id: u32,
+        buffer_id: u32,
         offset: u32,
         bytes: &[u8],
     ) -> Result<(), ProxyError> {
-        self.ensure_live_object_with(pool_id, Interface::WlShmPool)?;
-        let pool = self
-            .shm_pools
-            .get(&pool_id)
-            .ok_or(ProxyError::UnknownObject { id: pool_id })?;
-        let pool_size = u64::try_from(pool.size).map_err(|_| ProxyError::ShmWriteOutOfBounds)?;
+        self.ensure_live_object_with(buffer_id, Interface::WlBuffer)?;
+        let buf = self
+            .shm_buffers
+            .get(&buffer_id)
+            .ok_or(ProxyError::UnknownObject { id: buffer_id })?;
+        let buf_start = u64::from(buf.offset);
+        let buf_len = u64::try_from(buf.byte_len).map_err(|_| ProxyError::ShmWriteOutOfBounds)?;
+        let buf_end = buf_start
+            .checked_add(buf_len)
+            .ok_or(ProxyError::ShmWriteOutOfBounds)?;
+        let write_start = u64::from(offset);
         let write_len = u64::try_from(bytes.len()).map_err(|_| ProxyError::ShmWriteOutOfBounds)?;
-        let end = u64::from(offset)
+        let write_end = write_start
             .checked_add(write_len)
             .ok_or(ProxyError::ShmWriteOutOfBounds)?;
-        if end > pool_size {
+        if write_start < buf_start || write_end > buf_end {
             return Err(ProxyError::ShmWriteOutOfBounds);
         }
 
         let mut written = 0usize;
         while written < bytes.len() {
-            let file_offset = u64::from(offset)
+            let file_offset = write_start
                 .checked_add(u64::try_from(written).map_err(|_| ProxyError::ShmWriteOutOfBounds)?)
                 .ok_or(ProxyError::ShmWriteOutOfBounds)?;
-            match pwrite(&pool.fd, &bytes[written..], file_offset) {
+            match pwrite(&buf.fd, &bytes[written..], file_offset) {
                 Ok(0) => {
                     return Err(ProxyError::Io(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -1334,9 +1451,9 @@ impl Proxy {
         Ok(())
     }
 
-    fn validate_shm_create_buffer(&self, pool_id: u32, payload: &[u8]) -> Result<(), ProxyError> {
+    fn register_shm_buffer(&mut self, pool_id: u32, payload: &[u8]) -> Result<(), ProxyError> {
         let mut args = ArgReader::new(payload);
-        args.skip_word().map_err(ProxyError::Wire)?;
+        let buffer_id = args.read_u32().map_err(ProxyError::Wire)?;
         let offset = args.read_i32().map_err(ProxyError::Wire)?;
         let width = args.read_i32().map_err(ProxyError::Wire)?;
         let height = args.read_i32().map_err(ProxyError::Wire)?;
@@ -1344,6 +1461,7 @@ impl Proxy {
         args.skip_word().map_err(ProxyError::Wire)?;
         args.finish().map_err(ProxyError::Wire)?;
 
+        self.validate_client_new_id(buffer_id)?;
         let pool = self
             .shm_pools
             .get(&pool_id)
@@ -1351,13 +1469,28 @@ impl Proxy {
         if offset < 0 || width <= 0 || height <= 0 || stride <= 0 {
             return Err(ProxyError::InvalidShmBufferBounds);
         }
-        let total = i64::from(stride)
+        let offset_u32 = u32::try_from(offset).map_err(|_| ProxyError::InvalidShmBufferBounds)?;
+        let byte_len_i64 = i64::from(stride)
             .checked_mul(i64::from(height))
-            .and_then(|bytes| i64::from(offset).checked_add(bytes))
+            .ok_or(ProxyError::InvalidShmBufferBounds)?;
+        let total = i64::from(offset)
+            .checked_add(byte_len_i64)
             .ok_or(ProxyError::InvalidShmBufferBounds)?;
         if total > i64::from(pool.size) {
             return Err(ProxyError::InvalidShmBufferBounds);
         }
+        let byte_len =
+            usize::try_from(byte_len_i64).map_err(|_| ProxyError::InvalidShmBufferBounds)?;
+        let fd = Arc::clone(&pool.fd);
+        map_put(
+            &mut self.shm_buffers,
+            buffer_id,
+            ShmBufferState {
+                fd,
+                offset: offset_u32,
+                byte_len,
+            },
+        );
         Ok(())
     }
 
@@ -1445,15 +1578,11 @@ impl Proxy {
 
         let host_fd = redeem.redeem_syncobj(token).map_err(ProxyError::Redeem)?;
 
-        map_put(
-            &mut self.objects,
+        self.register_client_object(
             timeline_id,
-            ObjectEntry {
-                interface: Interface::WpLinuxDrmSyncobjTimelineV1,
-                version: manager_entry.version,
-                client_destroyed: false,
-            },
-        );
+            Interface::WpLinuxDrmSyncobjTimelineV1,
+            manager_entry.version,
+        )?;
 
         let mut args = ArgWriter::new();
         args.write_u32(timeline_id);
@@ -1542,6 +1671,7 @@ impl Proxy {
         }
 
         match (entry.interface, msg.opcode) {
+            (Interface::WlDisplay, WL_DISPLAY_EVT_ERROR) => self.handle_host_display_error(msg),
             (Interface::WlDisplay, WL_DISPLAY_EVT_DELETE_ID) => self.handle_host_delete_id(msg),
             (Interface::WlRegistry, WL_REGISTRY_EVT_GLOBAL) => self.handle_host_global(&msg),
             (Interface::WlRegistry, WL_REGISTRY_EVT_GLOBAL_REMOVE) => {
@@ -1572,10 +1702,38 @@ impl Proxy {
         }
     }
 
+    fn handle_host_display_error(&mut self, msg: WireMessage) -> Result<(), ProxyError> {
+        let mut args = ArgReader::new(&msg.payload);
+        let object_id = args.read_u32().map_err(ProxyError::Wire)?;
+        let code = args.read_u32().map_err(ProxyError::Wire)?;
+        let message = args.read_string().map_err(ProxyError::Wire)?.to_owned();
+        args.finish().map_err(ProxyError::Wire)?;
+
+        let interface = self.objects.get(&object_id).map(|entry| entry.interface);
+        self.send_final_vsock_message(&HostToGuest::WlMessage {
+            object_id: msg.object_id,
+            opcode: msg.opcode,
+            payload: msg.payload,
+        });
+
+        Err(ProxyError::CompositorError {
+            object_id,
+            interface,
+            code,
+            message,
+        })
+    }
+
     fn handle_host_delete_id(&mut self, msg: WireMessage) -> Result<(), ProxyError> {
         let mut args = ArgReader::new(&msg.payload);
         let deleted_id = args.read_u32().map_err(ProxyError::Wire)?;
         args.finish().map_err(ProxyError::Wire)?;
+        if deleted_id >= 2
+            && deleted_id < self.next_client_id
+            && self.objects.contains_key(&deleted_id)
+        {
+            set_add(&mut self.freed_client_ids, deleted_id);
+        }
         self.remove_object(deleted_id);
         let event = HostToGuest::WlMessage {
             object_id: msg.object_id,
@@ -1774,9 +1932,37 @@ impl Proxy {
     }
 
     fn validate_client_new_id(&self, id: u32) -> Result<(), ProxyError> {
-        if id == 0 || id >= SERVER_ID_START || self.objects.contains_key(&id) {
+        if !(2..WL_MAP_MAX_OBJECTS).contains(&id) || self.objects.contains_key(&id) {
             return Err(ProxyError::InvalidNewObjectId { id });
         }
+        if id != self.next_client_id && !self.freed_client_ids.contains(&id) {
+            return Err(ProxyError::InvalidNewObjectId { id });
+        }
+        Ok(())
+    }
+
+    fn register_client_object(
+        &mut self,
+        id: u32,
+        interface: Interface,
+        version: u32,
+    ) -> Result<(), ProxyError> {
+        self.validate_client_new_id(id)?;
+        if id == self.next_client_id {
+            self.next_client_id += 1;
+        } else {
+            let removed = self.freed_client_ids.remove(&id);
+            debug_assert!(removed);
+        }
+        map_put(
+            &mut self.objects,
+            id,
+            ObjectEntry {
+                interface,
+                version,
+                client_destroyed: false,
+            },
+        );
         Ok(())
     }
 
@@ -1786,17 +1972,8 @@ impl Proxy {
         parent_version: u32,
     ) -> Result<(), ProxyError> {
         for &(new_id, new_iface) in &inspected.new_objects {
-            self.validate_client_new_id(new_id)?;
             let version = inspected.bound_version.unwrap_or(parent_version);
-            map_put(
-                &mut self.objects,
-                new_id,
-                ObjectEntry {
-                    interface: new_iface,
-                    version,
-                    client_destroyed: false,
-                },
-            );
+            self.register_client_object(new_id, new_iface, version)?;
         }
         Ok(())
     }
@@ -1812,6 +1989,7 @@ impl Proxy {
     fn remove_object(&mut self, id: u32) {
         map_remove(&mut self.objects, &id);
         map_remove(&mut self.shm_pools, &id);
+        map_remove(&mut self.shm_buffers, &id);
         map_remove(&mut self.dmabuf_params, &id);
         map_remove(&mut self.surfaces, &id);
         map_remove(&mut self.xdg_surfaces, &id);
