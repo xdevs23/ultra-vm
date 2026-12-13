@@ -200,16 +200,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1797092632,
-        "narHash": "sha256-TJn1e2YbbJACwGizeRBbq3oA4fA+bli5r1lDPoY1jzo=",
+        "lastModified": 1797163598,
+        "narHash": "sha256-5mFlFic7UOBfRdu3yJE07sUddNDJcKhtQbmvNrqTAZM=",
         "owner": "xdevs23",
         "repo": "voidport",
-        "rev": "8c70781fd4803bc75ce8c72e68ba144f59e2c99d",
+        "rev": "a22ef5022aa6a5418c14613160793e5257349380",
         "type": "github"
       },
       "original": {
         "owner": "xdevs23",
-        "ref": "v2.0.0-beta19",
+        "ref": "v2.0.0-beta20",
         "repo": "voidport",
         "type": "github"
       }
