@@ -35,6 +35,7 @@ class MalformedSetting(ValueError):
 
 
 SIGNING_KEY = re.compile(r"(0x)?[0-9A-Fa-f]{8,40}")
+DISPLAY_POLICIES = ("off", "ask", "on")
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ class ResolvedConfig:
     port_mappings: list[PortMapping]
     add_hosts: list[AddedHost]
     signing_key: str | None
+    display_policy: str | None = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,23 @@ def read_signing_key(document):
     if not isinstance(key, str) or not SIGNING_KEY.fullmatch(key.strip()):
         raise MalformedSetting('"git.signingKey" must be a key id or fingerprint in hex')
     return key.strip()
+
+
+def read_display_policy(document, console, where):
+    if "display" not in document:
+        return None
+    section = document["display"]
+    if not isinstance(section, dict):
+        console.say(f'ignoring the "display" key in {where}: it is not a JSON object.')
+        return None
+    if "policy" not in section:
+        return None
+    policy = section["policy"]
+    if not isinstance(policy, str) or policy.strip() not in DISPLAY_POLICIES:
+        allowed = ", ".join(f'"{value}"' for value in DISPLAY_POLICIES)
+        console.say(f'ignoring "display.policy" in {where}: it must be one of {allowed}.')
+        return None
+    return policy.strip()
 
 
 def read_mounts(document, console, where):
@@ -566,6 +585,7 @@ def resolve(console, paths, base_mounts=()):
     add_hosts = []
     found_add_hosts = False
     signing_key = None
+    display_policy = None
     for path in paths:
         outcome, document, detail = read_document(path)
         if outcome == Outcome.ABSENT:
@@ -596,6 +616,9 @@ def resolve(console, paths, base_mounts=()):
             except MalformedSetting as error:
                 console.say(f"ignoring the signing key in {path}: {error}.")
 
+        if display_policy is None:
+            display_policy = read_display_policy(document, console, path)
+
         if identity:
             continue
         outcome, name, email, detail = read_identity(document)
@@ -611,7 +634,9 @@ def resolve(console, paths, base_mounts=()):
     if not identity:
         source = f"git config ({unusable})" if unusable else "git config"
         identity = (git_config("user.name"), git_config("user.email"), source)
-    return ResolvedConfig(*identity, mounts, port_mappings, add_hosts, signing_key)
+    return ResolvedConfig(
+        *identity, mounts, port_mappings, add_hosts, signing_key, display_policy
+    )
 
 
 SSH_KEY_TYPE = re.compile(r"[a-z0-9@.-]+")
@@ -750,6 +775,8 @@ def main(argv):
     print(f"identity-source {resolved.identity_source}")
     if resolved.signing_key is not None:
         print(f"signing-key {resolved.signing_key}")
+    if resolved.display_policy is not None:
+        print(f"display-policy {resolved.display_policy}")
     for entry in [*resolved.mounts, *resolved.port_mappings, *resolved.add_hosts]:
         print(entry.output_line())
     for tool, mount in logins.items():

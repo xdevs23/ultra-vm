@@ -564,6 +564,20 @@ in
         description = "Executables of the session that the memory rescue never stops while they run under the session's dtach, unless one of them runs under another.";
       };
     };
+
+    display = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Enable the guest Wayland display proxy daemon and display environment variables.";
+      };
+
+      xwayland = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Enable on-demand rootless Xwayland forwarding for X11 applications.";
+      };
+    };
   };
 
   config = {
@@ -731,6 +745,8 @@ in
     systemd.tmpfiles.rules = [
       "d /run/wlproxy 0700 root root -"
       "d /nix/.rw-store/build 0755 root root -"
+      "d /run/user/0 0700 root root -"
+      "d /tmp/.X11-unix 1777 root root -"
     ];
 
     systemd.services.isolated-vm-trim = {
@@ -772,6 +788,33 @@ in
       };
       serviceConfig = {
         ExecStart = "${stack.service}/bin/isolated-vm-guest-service";
+        Restart = "always";
+        RestartSec = "2s";
+      };
+    };
+
+    systemd.services.isolated-vm-display-guest = lib.mkIf cfg.display.enable {
+      description = "isolated-vm guest Wayland display proxy";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "isolated-vm-setup.service" ];
+      unitConfig = {
+        RequiresMountsFor = [ runtimeDir ];
+        ConditionPathExists = "${runtimeDir}/display-port";
+      };
+      serviceConfig = {
+        ExecStart = lib.concatStringsSep " " (
+          [
+            "${stack.display-guest}/bin/isolated-vm-display-guest"
+            "--wayland-socket"
+            "/run/user/0/wayland-0"
+          ]
+          ++ lib.optionals cfg.display.xwayland [
+            "--xwayland-bin"
+            "${pkgs.xwayland}/bin/Xwayland"
+            "--x11-display"
+            "0"
+          ]
+        );
         Restart = "always";
         RestartSec = "2s";
       };
@@ -948,10 +991,21 @@ in
       autostart = false;
     };
 
-    environment.variables = reportVariables // {
-      SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
-      NIX_SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
-    };
+    environment.variables =
+      reportVariables
+      // {
+        SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
+        NIX_SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
+      }
+      // lib.optionalAttrs cfg.display.enable (
+        {
+          XDG_RUNTIME_DIR = "/run/user/0";
+          WAYLAND_DISPLAY = "wayland-0";
+        }
+        // lib.optionalAttrs cfg.display.xwayland {
+          DISPLAY = ":0";
+        }
+      );
 
     nix.settings.experimental-features = [
       "nix-command"

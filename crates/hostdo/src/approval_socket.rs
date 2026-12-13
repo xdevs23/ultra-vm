@@ -28,7 +28,7 @@ fn socket_from(value: Option<OsString>) -> Option<PathBuf> {
 }
 
 #[derive(Debug)]
-pub(crate) enum ExchangeError {
+pub enum ExchangeError {
     Encode(serde_json::Error),
     Connect(io::Error),
     Send(io::Error),
@@ -102,14 +102,15 @@ impl Error for ExchangeError {
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StatusUpdate {
+pub struct StatusUpdate {
     status: String,
     #[serde(default)]
     message: Option<String>,
 }
 
 impl StatusUpdate {
-    pub(crate) fn display_text(&self) -> &str {
+    #[must_use]
+    pub fn display_text(&self) -> &str {
         self.message
             .as_deref()
             .map(str::trim)
@@ -120,7 +121,7 @@ impl StatusUpdate {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CommandVerdict {
+pub struct CommandVerdict {
     approved: bool,
     #[serde(default)]
     reason: Option<String>,
@@ -212,14 +213,14 @@ impl TryFrom<PromptReplyLine> for PromptReply {
     }
 }
 
-pub(crate) struct Watch<'fd, C> {
-    pub(crate) fd: BorrowedFd<'fd>,
-    pub(crate) events: PollFlags,
-    pub(crate) cause: C,
+pub struct Watch<'fd, C> {
+    pub fd: BorrowedFd<'fd>,
+    pub events: PollFlags,
+    pub cause: C,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Awaited<R, C> {
+pub enum Awaited<R, C> {
     Status(StatusUpdate),
     Replied(R),
     Interrupted(C),
@@ -260,7 +261,7 @@ fn woken_without_waiting<C: Copy>(watches: &[Watch<'_, C>]) -> Result<Option<C>,
     }
 }
 
-pub(crate) struct Exchange {
+pub struct Exchange {
     stream: UnixStream,
     request: Vec<u8>,
     sent: usize,
@@ -268,7 +269,7 @@ pub(crate) struct Exchange {
 }
 
 impl Exchange {
-    pub(crate) fn start(socket: &Path, pending: &Pending) -> Result<Self, ExchangeError> {
+    pub fn start(socket: &Path, pending: &Pending) -> Result<Self, ExchangeError> {
         let mut request = serde_json::to_vec(pending).map_err(ExchangeError::Encode)?;
         request.push(b'\n');
         let stream = UnixStream::connect(socket).map_err(ExchangeError::Connect)?;
@@ -283,7 +284,7 @@ impl Exchange {
         })
     }
 
-    pub(crate) fn await_reply<R: DeserializeOwned, C: Copy>(
+    pub fn await_reply<R: DeserializeOwned, C: Copy>(
         &mut self,
         watches: &[Watch<'_, C>],
     ) -> Result<Awaited<R, C>, ExchangeError> {

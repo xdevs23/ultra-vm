@@ -514,9 +514,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "isolated-vm-display-wire"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "isolated-vm-manager"
 version = "0.1.0"
 dependencies = [
+ "isolated-vm-display-wire",
  "isolated-vm-service",
  "ratatui",
  "rustix",

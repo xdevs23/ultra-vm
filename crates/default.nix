@@ -83,6 +83,27 @@ in
       };
     };
 
+  display-host = crate {
+    name = "isolated-vm-display-host";
+    crates = [
+      "display-host"
+      "display-wire"
+      "hostdo"
+      "channel"
+      "log"
+    ];
+  };
+
+  display-guest = crate {
+    name = "isolated-vm-display-guest";
+    crates = [
+      "display-guest"
+      "display-wire"
+      "channel"
+      "log"
+    ];
+  };
+
   manager = crate {
     name = "isolated-vm-manager";
     crates = [
@@ -91,6 +112,7 @@ in
       "channel"
       "log"
       "registry"
+      "display-wire"
     ];
     meta.mainProgram = "isolated-vm-manager";
   };

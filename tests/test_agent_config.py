@@ -398,6 +398,51 @@ class IsolatedAgentConfigTests(unittest.TestCase):
             self.assertTrue((xdg / "old-vm").is_dir())
             self.assertTrue((xdg / NAME).is_dir())
 
+    def test_display_policy_accepts_valid_values_and_emits_line(self):
+        for policy in ("off", "ask", "on"):
+            with self.subTest(policy=policy):
+                with tempfile.TemporaryDirectory() as root:
+                    project, xdg = Path(root, "project"), Path(root, "xdg")
+                    project.mkdir()
+                    (project / f".{NAME}-config").write_text(
+                        f'{{"display": {{"policy": "{policy}"}}}}'
+                    )
+                    output = self.run_tool(cwd=project, xdg=str(xdg))
+                    self.assertIn(f"display-policy {policy}", output)
+
+    def test_project_display_policy_overrides_user_display_policy(self):
+        documents = {
+            "/project": (CONFIG.Outcome.USABLE, {"display": {"policy": "on"}}, ""),
+            "/user": (CONFIG.Outcome.USABLE, {"display": {"policy": "ask"}}, ""),
+        }
+        console = Console()
+        result = self.resolve_documents(documents, console)
+        self.assertEqual(result.display_policy, "on")
+        self.assertEqual(console.messages, [])
+
+    def test_malformed_display_config_is_ignored_for_next_layer(self):
+        for bad_display in ("on", {"policy": "hide"}, {"policy": "invalid"}, {"policy": True}):
+            with self.subTest(display=bad_display):
+                documents = {
+                    "/project": (CONFIG.Outcome.USABLE, {"display": bad_display}, ""),
+                    "/user": (CONFIG.Outcome.USABLE, {"display": {"policy": "ask"}}, ""),
+                }
+                console = Console()
+                result = self.resolve_documents(documents, console)
+                self.assertEqual(result.display_policy, "ask")
+                self.assertEqual(len(console.messages), 1)
+
+    def test_no_display_policy_without_one_in_a_config(self):
+        documents = {"/user": (CONFIG.Outcome.USABLE, {"display": {}}, "")}
+        console = Console()
+        self.assertIsNone(self.resolve_documents(documents, console).display_policy)
+        self.assertEqual(console.messages, [])
+        with tempfile.TemporaryDirectory() as root:
+            project, xdg = Path(root, "project"), Path(root, "xdg")
+            project.mkdir()
+            output = self.run_tool(cwd=project, xdg=str(xdg))
+            self.assertFalse([line for line in output if line.startswith("display-policy ")])
+
 
 if __name__ == "__main__":
     unittest.main()

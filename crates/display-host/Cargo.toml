@@ -1,0 +1,39 @@
+[package]
+name = "isolated-vm-display-host"
+version = "0.1.0"
+edition = "2021"
+description = "Host-side Wayland display proxy and policy/approval broker for isolated-vm"
+license = "MIT"
+
+[dependencies]
+hostdo = { path = "../hostdo" }
+isolated-vm-display-wire = { path = "../display-wire" }
+nix = { version = "=0.31.3", features = ["poll", "process", "signal", "socket"] }
+rustix = { version = "=1.1.6", features = ["event", "fs", "net", "pipe", "process"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.150"
+vm-channel = { path = "../channel" }
+vm-log = { path = "../log" }
+
+[[bin]]
+name = "isolated-vm-display-host"
+path = "src/bin/isolated-vm-display-host.rs"
+
+[[bin]]
+name = "isolated-vm-display-broker"
+path = "src/bin/isolated-vm-display-broker.rs"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_results = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+strip = true

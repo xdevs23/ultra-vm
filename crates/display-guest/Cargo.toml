@@ -1,0 +1,29 @@
+[package]
+name = "isolated-vm-display-guest"
+version = "0.1.0"
+edition = "2021"
+description = "Guest Wayland display proxy, /dev/ftlproxy-display exporter, and on-demand rootless Xwayland manager"
+license = "MIT"
+
+[[bin]]
+name = "isolated-vm-display-guest"
+path = "src/main.rs"
+
+[dependencies]
+isolated-vm-display-wire = { path = "../display-wire" }
+libc = "=0.2.191"
+rustix = { version = "=1.1.6", features = ["event", "fs", "net"] }
+vm-channel = { path = "../channel" }
+vm-log = { path = "../log" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_results = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+undocumented_unsafe_blocks = "deny"

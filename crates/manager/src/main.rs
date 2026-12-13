@@ -4,12 +4,17 @@ mod stop;
 
 use std::collections::HashSet;
 use std::fs::{DirBuilder, Permissions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use isolated_vm_display_wire::broker_control::{decode_line, encode_line, MAX_LINE_LEN};
+use isolated_vm_display_wire::policy::{ControlReply, ControlRequest, ControlStatus, DisplayPolicy};
 use isolated_vm_service::qmp::Qmp;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout};
@@ -395,6 +400,59 @@ fn run_tui() -> std::io::Result<()> {
     result
 }
 
+const DISPLAY_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn parse_display_request(action: Option<&str>) -> Result<ControlRequest, String> {
+    match action {
+        None | Some("status") => Ok(ControlRequest::Status),
+        Some(raw) => DisplayPolicy::from_str(raw)
+            .map(|policy| ControlRequest::Set { policy })
+            .map_err(|e| format!("{e}: {raw}")),
+    }
+}
+
+fn send_display_control(sock_path: &Path, request: ControlRequest) -> Result<ControlStatus, String> {
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("could not connect to {}: {e}", sock_path.display()))?;
+    stream
+        .set_read_timeout(Some(DISPLAY_CONTROL_TIMEOUT))
+        .map_err(|e| format!("could not set socket read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(DISPLAY_CONTROL_TIMEOUT))
+        .map_err(|e| format!("could not set socket write timeout: {e}"))?;
+
+    let payload = encode_line(&request).map_err(|e| format!("could not encode request: {e}"))?;
+    stream
+        .write_all(&payload)
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("could not write request: {e}"))?;
+
+    let mut line = Vec::new();
+    let max_read = u64::try_from(MAX_LINE_LEN).unwrap_or(u64::MAX).saturating_add(1);
+    let mut reader = BufReader::new(stream).take(max_read);
+    reader
+        .read_until(b'\n', &mut line)
+        .map_err(|e| format!("could not read reply: {e}"))?;
+    if line.is_empty() {
+        return Err("display broker closed control socket without a reply".into());
+    }
+    if line.len() > MAX_LINE_LEN {
+        return Err(format!("display broker reply exceeded {MAX_LINE_LEN} byte limit"));
+    }
+
+    match decode_line::<ControlReply>(&line).map_err(|e| format!("could not decode reply: {e}"))? {
+        ControlReply::Status(status) => Ok(status),
+        ControlReply::Error { message } => Err(message),
+    }
+}
+
+fn format_display_status(status: ControlStatus) -> String {
+    format!(
+        "policy={} clients={} gpu_redeem={} security_context={}",
+        status.policy, status.active_clients, status.has_gpu_redeem, status.security_context
+    )
+}
+
 fn find_vm(spec: &str) -> Option<RegistryEntry> {
     scan_registry().into_iter().find(|v| {
         v.id == spec
@@ -513,6 +571,35 @@ fn main() {
             }
             std::process::exit(1);
         }
+        Some("display") => {
+            let Some(vm_spec) = args.get(1) else {
+                eprintln!("usage: display <vm-id|project> [status|off|ask|on|hide]");
+                std::process::exit(2);
+            };
+            if args.len() > 3 {
+                eprintln!("usage: display <vm-id|project> [status|off|ask|on|hide]");
+                std::process::exit(2);
+            }
+            let request = match parse_display_request(args.get(2).map(String::as_str)) {
+                Ok(req) => req,
+                Err(e) => {
+                    eprintln!("{e}\nusage: display <vm-id|project> [status|off|ask|on|hide]");
+                    std::process::exit(2);
+                }
+            };
+            let Some(reg) = find_vm(vm_spec) else {
+                eprintln!("no such VM: {vm_spec}");
+                std::process::exit(1);
+            };
+            let sock = Path::new(&reg.vm_dir).join("display-control.sock");
+            match send_display_control(&sock, request) {
+                Ok(status) => println!("{}", format_display_status(status)),
+                Err(e) => {
+                    eprintln!("display failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("setup-gh") => match setup_gh(&args[1..]) {
             Ok(dir) => println!(
                 "stored the gh login in {}\n\
@@ -527,9 +614,103 @@ fn main() {
         Some(other) => {
             eprintln!(
                 "unknown subcommand: {other}\n\
-                 usage: isolated-vm-manager [list|grant|stop|shell|voidport-tui|setup-gh [gh auth login options]]"
+                 usage: isolated-vm-manager [list|grant|stop|shell|display|voidport-tui|setup-gh [gh auth login options]]"
             );
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn parse_display_request_accepts_status_and_policies() {
+        assert_eq!(parse_display_request(None), Ok(ControlRequest::Status));
+        assert_eq!(
+            parse_display_request(Some("status")),
+            Ok(ControlRequest::Status)
+        );
+        assert_eq!(
+            parse_display_request(Some("off")),
+            Ok(ControlRequest::Set {
+                policy: DisplayPolicy::Off
+            })
+        );
+        assert_eq!(
+            parse_display_request(Some("ask")),
+            Ok(ControlRequest::Set {
+                policy: DisplayPolicy::Ask
+            })
+        );
+        assert_eq!(
+            parse_display_request(Some("on")),
+            Ok(ControlRequest::Set {
+                policy: DisplayPolicy::On
+            })
+        );
+        assert_eq!(
+            parse_display_request(Some("hide")),
+            Ok(ControlRequest::Set {
+                policy: DisplayPolicy::Hide
+            })
+        );
+        assert!(parse_display_request(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn send_display_control_round_trips_status_and_error() {
+        let dir = std::env::temp_dir().join(format!("ivm-mgr-display-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("display-control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for expected_err in [false, true] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut line = Vec::new();
+                reader.read_until(b'\n', &mut line).unwrap();
+                let req: ControlRequest = decode_line(&line).unwrap();
+                let reply = if expected_err {
+                    ControlReply::Error {
+                        message: "denied".into(),
+                    }
+                } else {
+                    let policy = match req {
+                        ControlRequest::Status => DisplayPolicy::Ask,
+                        ControlRequest::Set { policy } => policy,
+                    };
+                    ControlReply::Status(ControlStatus {
+                        policy,
+                        active_clients: 2,
+                        has_gpu_redeem: true,
+                        security_context: false,
+                    })
+                };
+                conn.write_all(&encode_line(&reply).unwrap()).unwrap();
+            }
+        });
+
+        let status = send_display_control(
+            &sock,
+            ControlRequest::Set {
+                policy: DisplayPolicy::Hide,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            format_display_status(status),
+            "policy=hide clients=2 gpu_redeem=true security_context=false"
+        );
+
+        let err = send_display_control(&sock, ControlRequest::Status).unwrap_err();
+        assert_eq!(err, "denied");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

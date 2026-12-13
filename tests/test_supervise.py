@@ -86,9 +86,22 @@ echo "$$" > {self.keeper_pid}
     def socket_binder(self, body='shift 2\nexec "$@"'):
         return self.stand_in("socket-binder", body)
 
+    def default_display_broker(self):
+        return self.stand_in("display-broker", f"""
+case "$1" in
+  bind-seqpacket)
+    shift 3
+    exec "$@"
+    ;;
+  serve)
+    read -r _ < {self.never_written}
+    ;;
+esac""")
+
     def supervise(self, hostdo_broker, file_server, host_service="true", gpu_relay=None,
                   socket_binder=None, voidport_keeper=None, stderr=subprocess.DEVNULL,
-                  qemu_launch="exec"):
+                  qemu_launch="exec", display_broker=None, display_host="/bin/display-host",
+                  bwrap="/bin/bwrap", display_port="", display_policy="off"):
         qemu = self.base / "qemu-system-x86"
         qemu.symlink_to(self.bash)
         runner = self.base / "runner" / "bin"
@@ -113,6 +126,10 @@ echo "$$" > {self.keeper_pid}
             ("@hostdoBroker@", str(hostdo_broker)),
             ("@shareBroker@", str(share_broker)),
             ("@hostService@", str(host_service)),
+            ("@displayBroker@", str(display_broker or self.default_display_broker())),
+            ("@displayHost@", str(display_host)),
+            ("@bwrap@", str(bwrap)),
+            ("@displayRedeemSocket@", "ftlproxy-display.sock"),
         ):
             script = script.replace(placeholder, command)
         if gpu_relay is not None:
@@ -128,7 +145,8 @@ echo "$$" > {self.keeper_pid}
         supervisor = subprocess.Popen(
             [self.bash, str(supervisor_script), str(self.vm), str(self.vm / "data"),
              str(runner.parent), str(self.registry), "vm", str(self.base), "42", "49194",
-             "namespace", "store-namespace", "project", "49195", "127.0.0.1:0"],
+             "namespace", "store-namespace", "project", "49195", "127.0.0.1:0",
+             str(display_port), str(display_policy)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
         )
         if supervisor.stderr is not None:
@@ -391,6 +409,101 @@ exit 0""")
         reported = supervisor.stderr.read()
         self.assertNotIn(b"voidport keeper", reported)
         self.assertNotIn(b"keeper-disconnected", reported)
+
+    def test_gpu_relay_is_wrapped_with_bind_seqpacket_and_fd_placeholder(self):
+        broker_args = self.base / "bind-seqpacket-args"
+        relay_args = self.base / "relay-args"
+        display_broker = self.stand_in("display-broker", f"""
+if [ "$1" = bind-seqpacket ]; then
+  printf '%s\\n' "$@" > {broker_args}
+  shift 3
+  exec "$@"
+fi
+read -r _ < {self.never_written}""")
+        relay = self.stand_in("gpu-relay", f"""
+printf '%s\\n' "$@" > {relay_args}
+echo started > {self.starts}
+read -r _ < {self.never_written}""")
+        supervisor = self.supervise(
+            self.blocking_broker(),
+            self.blocking_file_server(),
+            gpu_relay=relay,
+            socket_binder=self.socket_binder(),
+            display_broker=display_broker,
+        )
+        with open(self.starts, "r+b", buffering=0) as starts, \
+                open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
+            self.assertEqual(starts.readline(), b"started\n")
+            vm_may_end.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+        self.assertEqual(
+            broker_args.read_text().splitlines(),
+            [
+                "bind-seqpacket",
+                str(self.vm / "ftlproxy-display.sock"),
+                "--",
+                str(relay),
+                self.render_node,
+                "{FD}",
+            ],
+        )
+        self.assertEqual(relay_args.read_text().splitlines(), [self.render_node, "{FD}"])
+
+    def test_display_broker_starts_restarts_on_crash_and_exits_with_vm(self):
+        ended_once = self.base / "display-ended-once"
+        broker_args = self.base / "display-broker-args"
+        broker_pid = self.base / "display-broker-pid"
+        display_broker = self.stand_in("display-broker", f"""
+if [ "$1" = bind-seqpacket ]; then
+  shift 3
+  exec "$@"
+fi
+printf '%s\\n' "$@" > {broker_args}
+echo "$$" > {broker_pid}
+echo started > {self.starts}
+[ -e {ended_once} ] && read -r _ < {self.never_written}
+touch {ended_once}
+exit 1""")
+        relay = self.stand_in("gpu-relay", f"read -r _ < {self.never_written}")
+        supervisor = self.supervise(
+            self.blocking_broker(),
+            self.blocking_file_server(),
+            gpu_relay=relay,
+            socket_binder=self.socket_binder(),
+            display_broker=display_broker,
+            display_host="/bin/custom-display-host",
+            bwrap="/bin/custom-bwrap",
+            display_port="51242",
+            display_policy="ask",
+        )
+        exited = os.pidfd_open(supervisor.pid)
+        self.addCleanup(os.close, exited)
+        with open(self.starts, "r+b", buffering=0) as starts, \
+                open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
+            for _ in range(2):
+                ready, _, _ = select.select([starts, exited], [], [])
+                self.assertIn(starts, ready, "the supervisor exited before the display broker started")
+                self.assertEqual(starts.readline(), b"started\n")
+            pid = int(broker_pid.read_text())
+            self.assertTrue(self.running(pid))
+            vm_may_end.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+            self.assertTrue(self.exited(pid), "the display broker outlived its VM")
+        self.assertEqual(
+            broker_args.read_text().splitlines(),
+            [
+                "serve",
+                "--vm-dir", str(self.vm),
+                "--vm-id", "vm",
+                "--project", str(self.base),
+                "--cid", "42",
+                "--port", "51242",
+                "--policy", "ask",
+                "--display-host", "/bin/custom-display-host",
+                "--bwrap", "/bin/custom-bwrap",
+                "--redeem-socket", str(self.vm / "ftlproxy-display.sock"),
+            ],
+        )
 
 if __name__ == "__main__":
     unittest.main()

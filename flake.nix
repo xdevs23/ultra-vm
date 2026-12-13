@@ -97,7 +97,19 @@
             ];
           });
           gpuSocket = "ftlproxy.sock";
+          displayRedeemSocket = "ftlproxy-display.sock";
           relayLauncher = lib.getExe' ftlproxyPackages.ftlproxy-relay-launcher "ftlproxy-relay-launcher";
+          validDisplayPolicies = [
+            "off"
+            "ask"
+            "on"
+          ];
+          assertDisplayPolicy =
+            policy:
+            if builtins.elem policy validDisplayPolicies then
+              policy
+            else
+              throw "isolated-vm: defaultDisplayPolicy must be one of ${lib.concatStringsSep ", " validDisplayPolicies}, got ${builtins.toJSON policy}";
 
           gpuRelay = substituted {
             name = "isolated-vm-gpu-relay";
@@ -149,6 +161,10 @@
               "@socketBinder@" = lib.getExe' pkgs.s6 "s6-ipcserver-socketbinder";
               "@gpuRelay@" = lib.getExe gpuRelay;
               "@gpuSocket@" = gpuSocket;
+              "@displayBroker@" = lib.getExe' crates.display-host "isolated-vm-display-broker";
+              "@displayHost@" = lib.getExe' crates.display-host "isolated-vm-display-host";
+              "@bwrap@" = lib.getExe pkgs.bubblewrap;
+              "@displayRedeemSocket@" = displayRedeemSocket;
             };
           };
 
@@ -188,8 +204,10 @@
             {
               configName,
               legacyConfigNames ? [ ],
+              defaultDisplayPolicy ? "off",
             }:
             let
+              toolsetDefaultDisplayPolicy = assertDisplayPolicy defaultDisplayPolicy;
               configTool = pkgs.writeShellScriptBin "isolated-vm-config" ''
                 exec ${pkgs.python3}/bin/python3 ${./host/agent-config.py} \
                   ${
@@ -238,6 +256,7 @@
                   role,
                   guest,
                   launchExtension,
+                  defaultDisplayPolicy ? toolsetDefaultDisplayPolicy,
                 }:
                 substituted {
                   inherit name;
@@ -262,6 +281,7 @@
                     "@role@" = role;
                     "@name@" = name;
                     "@launchExtension@" = launchExtension;
+                    "@defaultDisplayPolicy@" = assertDisplayPolicy defaultDisplayPolicy;
                     "@runner@" = "${guest.runner}";
                     "@regInfo@" = "${guest.regInfo}";
                     "@storePaths@" = guest.storePaths;
@@ -290,8 +310,10 @@
                   guestModules ? [ ],
                   specialArgs ? { },
                   launchExtension ? null,
+                  defaultDisplayPolicy ? toolsetDefaultDisplayPolicy,
                 }:
                 let
+                  checkedDisplayPolicy = assertDisplayPolicy defaultDisplayPolicy;
                   built = guest { inherit guestModules specialArgs; };
                 in
                 {
@@ -302,6 +324,7 @@
                     guest = built;
                     role = "project";
                     launchExtension = lib.optionalString (launchExtension != null) (lib.getExe launchExtension);
+                    defaultDisplayPolicy = checkedDisplayPolicy;
                   };
                 };
 

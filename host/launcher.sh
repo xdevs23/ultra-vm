@@ -129,7 +129,7 @@ for _arg in "$@"; do
   printf '%s\n' "$_arg" >> "$DATA_DIR/session-args"
 done
 
-git_name="" git_email="" _id_src="" signing_key=""
+git_name="" git_email="" _id_src="" signing_key="" CONFIG_DISPLAY_POLICY=""
 CONFIG_MOUNTS=()
 CONFIG_PATHS=()
 CONFIG_PORT_MAPPINGS=()
@@ -168,6 +168,7 @@ if [ "$ROLE" = project ]; then
       identity-email) git_email="$_value" ;;
       identity-source) _id_src="$_value" ;;
       signing-key) signing_key="$_value" ;;
+      display-policy) CONFIG_DISPLAY_POLICY="$_value" ;;
       mount) CONFIG_MOUNTS+=("$_value") ;;
       port-mapping) CONFIG_PORT_MAPPINGS+=("$_value") ;;
       add-host) CONFIG_ADD_HOSTS+=("$_value") ;;
@@ -188,6 +189,14 @@ if [ "$ROLE" = project ]; then
     echo "[$PROG] stored logins, read-only: ${CONFIG_LOGINS[*]}" >&2
   fi
 fi
+
+DISPLAY_POLICY="${ISOLATED_VM_DISPLAY:-${CONFIG_DISPLAY_POLICY:-@defaultDisplayPolicy@}}"
+case "$DISPLAY_POLICY" in
+  off|ask|on) ;;
+  *)
+    echo "$PROG: ERROR: ISOLATED_VM_DISPLAY must be one of off, ask, on." >&2
+    exit 1 ;;
+esac
 
 _cv_id="$(od -An -tx1 -N6 /dev/urandom 2>/dev/null | tr -d ' \n')"
 [ -n "$_cv_id" ] || _cv_id="$(printf '%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM")"
@@ -362,7 +371,7 @@ VSOCK_CID=""
 _rejected=()
 while [ -z "$VSOCK_CID" ]; do
   if ! _candidate="$(python3 @cidProbe@ \
-    --port-base 49152 --port-base 50176 \
+    --port-base 49152 --port-base 50176 --port-base 51200 \
     "${_claimed_cids[@]}" "${_rejected[@]}")"; then
     echo "$PROG: ERROR: no free vsock context id for the namespace channel." >&2
     exit 1
@@ -378,6 +387,10 @@ done
 
 HOSTDO_PORT=$((49152 + VSOCK_CID))
 SHARE_PORT=$((50176 + VSOCK_CID))
+DISPLAY_PORT=""
+if [ "$ROLE" = project ]; then
+  DISPLAY_PORT=$((51200 + VSOCK_CID))
+fi
 
 NAMESPACE="$(@fileServer@ name "$VM_ID")"
 VOIDPORT_CTL="$(@fileServer@ socket)"
@@ -569,6 +582,11 @@ chmod 600 "$DATA_DIR/hostdo-port"
 
 printf '%s\n' "$SHARE_PORT" > "$DATA_DIR/share-port"
 chmod 600 "$DATA_DIR/share-port"
+if [ -n "$DISPLAY_PORT" ]; then
+  emit_env ISOLATED_VM_DISPLAY_PORT "$DISPLAY_PORT"
+  printf '%s\n' "$DISPLAY_PORT" > "$DATA_DIR/display-port"
+  chmod 600 "$DATA_DIR/display-port"
+fi
 if [ "$ROLE" = auxiliary ]; then
   printf '%s\n' "$AUX_NAME" > "$DATA_DIR/auxiliary-name"
   chmod 600 "$DATA_DIR/auxiliary-name"
@@ -648,6 +666,7 @@ setsid @supervise@ \
   "$VM_DIR" "$DATA_DIR" "$RUNNER" \
   "$RUN_BASE/vms/$VM_ID.json" "$VM_ID" "$PROJECT" "$VSOCK_CID" \
   "$HOSTDO_PORT" "$NAMESPACE" "$STORE_NAMESPACE" "$ROLE" "$SHARE_PORT" "$SHARE_LISTEN" \
+  "$DISPLAY_PORT" "$DISPLAY_POLICY" \
   ${EXPORT_RECORD[@]+"${EXPORT_RECORD[@]}"} \
   </dev/null >"$VM_DIR/supervise.log" 2>&1 &
 VM_PID=$!

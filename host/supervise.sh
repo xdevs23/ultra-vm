@@ -13,7 +13,9 @@ STORE_NAMESPACE="${10}"
 ROLE="${11}"
 SHARE_PORT="${12}"
 SHARE_LISTEN="${13}"
-EXPORT_RECORD=("${@:14:1}")
+DISPLAY_PORT="${14:-}"
+DISPLAY_POLICY="${15:-off}"
+EXPORT_RECORD=("${@:16:1}")
 
 cd "$VM_DIR"
 
@@ -25,6 +27,7 @@ SERVICE_PID=""
 KEEPER_PID=""
 VOIDPORT_KEEPER_PID=""
 GPU_RELAY_PID=""
+DISPLAY_BROKER_PID=""
 NAMESPACE_JOINED=""
 
 QEMU_OOM_SCORE_ADJ=500
@@ -42,6 +45,7 @@ reap() {
   [ -n "$SHARE_PID" ] && kill "$SHARE_PID" 2>/dev/null || true
   [ -n "$KEEPER_PID" ] && kill "$KEEPER_PID" 2>/dev/null || true
   [ -n "$GPU_RELAY_PID" ] && kill "$GPU_RELAY_PID" 2>/dev/null || true
+  [ -n "$DISPLAY_BROKER_PID" ] && kill "$DISPLAY_BROKER_PID" 2>/dev/null || true
 
   if handed_off; then
     [ -n "$REGISTRY_FILE" ] && rm -f "$REGISTRY_FILE" 2>/dev/null || true
@@ -137,13 +141,29 @@ start_gpu_relay() {
   mkfifo "$listening"
   @setpriv@ --pdeathsig=TERM @socketBinder@ -B @gpuSocket@ \
     "$BASH" -c "echo >&3 && exec \"\$@\" 3>&-" gpu-relay \
-    @gpuRelay@ "$(cat "$VM_DIR/gpu-render-node")" \
+    @displayBroker@ bind-seqpacket "$VM_DIR/@displayRedeemSocket@" -- \
+    @gpuRelay@ "$(cat "$VM_DIR/gpu-render-node")" "{FD}" \
     3>"$listening" >>"$VM_DIR/gpu-relay.log" 2>&1 &
   GPU_RELAY_PID=$!
   read -r _ <"$listening" || exit_not_up "GPU relay socket" "$VM_DIR/gpu-relay.log"
   rm "$listening"
 }
 [ -f "$VM_DIR/gpu-render-node" ] && start_gpu_relay
+
+start_display_broker() {
+  local redeem_args=()
+  [ -f "$VM_DIR/gpu-render-node" ] && redeem_args=(--redeem-socket "$VM_DIR/@displayRedeemSocket@")
+  @setpriv@ --pdeathsig=TERM @displayBroker@ serve \
+    --vm-dir "$VM_DIR" --vm-id "$VM_ID" --project "$PROJECT" \
+    --cid "$VSOCK_CID" --port "$DISPLAY_PORT" --policy "$DISPLAY_POLICY" \
+    --display-host @displayHost@ --bwrap @bwrap@ \
+    ${redeem_args[@]+"${redeem_args[@]}"} \
+    >>"$VM_DIR/display-broker.log" 2>&1 &
+  DISPLAY_BROKER_PID=$!
+}
+if [ "$ROLE" = project ] && [ -n "$DISPLAY_PORT" ]; then
+  start_display_broker
+fi
 
 (
   echo "$QEMU_OOM_SCORE_ADJ" 2>/dev/null > /proc/self/oom_score_adj \
@@ -214,7 +234,8 @@ while :; do
   STATUS=0
   wait -n -p ENDED "$QEMU_PID" ${HOSTDO_PID:+"$HOSTDO_PID"} ${SHARE_PID:+"$SHARE_PID"} \
     ${SERVICE_PID:+"$SERVICE_PID"} ${KEEPER_PID:+"$KEEPER_PID"} \
-    ${VOIDPORT_KEEPER_PID:+"$VOIDPORT_KEEPER_PID"} ${GPU_RELAY_PID:+"$GPU_RELAY_PID"} || STATUS=$?
+    ${VOIDPORT_KEEPER_PID:+"$VOIDPORT_KEEPER_PID"} ${GPU_RELAY_PID:+"$GPU_RELAY_PID"} \
+    ${DISPLAY_BROKER_PID:+"$DISPLAY_BROKER_PID"} || STATUS=$?
   case "${ENDED:-}" in
     "") exit "$STATUS" ;;
     "$QEMU_PID") exit "$STATUS" ;;
@@ -249,6 +270,10 @@ while :; do
         echo "supervise: the GPU relay exited with status $STATUS; the VM gets its GPU back at its next launch" >&2
         tail -10 "$VM_DIR/gpu-relay.log" >&2 2>/dev/null || true
       fi
+      ;;
+    "$DISPLAY_BROKER_PID")
+      DISPLAY_BROKER_PID=""
+      start_again_unless_refused "display broker" "$STATUS" start_display_broker
       ;;
   esac
 done
