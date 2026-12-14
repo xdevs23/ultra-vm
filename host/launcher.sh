@@ -370,7 +370,7 @@ if [ "$ROLE" = project ]; then
   fi
 
   if [ -n "$LAUNCH_EXTENSION" ]; then
-    _extension_lines="$("$LAUNCH_EXTENSION" "$LAUNCH_CWD" "$VM_DIR" "$DATA_DIR")" || {
+    _extension_lines="$(ISOLATED_VM_GUEST_CWD="${PROJECT:-/root}" "$LAUNCH_EXTENSION" "$LAUNCH_CWD" "$VM_DIR" "$DATA_DIR")" || {
       echo "$PROG: ERROR: the launch extension $LAUNCH_EXTENSION failed." >&2
       exit 1
     }

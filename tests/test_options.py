@@ -87,26 +87,7 @@ class LauncherOptionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("refusing to isolate", result.stderr)
 
-    def test_mount_project_disabled_omits_project_share_and_passes_launch_cwd_to_extension(self):
-        launch_cwd = self.base / "caller-cwd"
-        ext_share = self.base / "ext-share"
-        vm_dir = self.base / "vm"
-        data_dir = vm_dir / "data"
-        launch_cwd.mkdir()
-        ext_share.mkdir()
-        data_dir.mkdir(parents=True)
-
-        ext_args = self.base / "ext-args"
-        extension = self.base / "extension.sh"
-        extension.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -euo pipefail\n"
-            f'printf "%s\\n" "$@" > {ext_args}\n'
-            f'printf "share\\t%s\\t%s\\tro\\t%s\\n" "{ext_share}" "/mnt/ext" "{ext_share}"\n'
-            'printf "env\\tEXT_VAR\\tfrom-ext\\n"\n'
-        )
-        extension.chmod(0o755)
-
+    def test_launch_extension_receives_launch_cwd_and_guest_cwd_for_both_mount_modes(self):
         helpers = extract_launcher_section("check_path() {", "\nPROJECT=")
         env_helpers = extract_launcher_section("assignment() {", '\n: > "$DATA_DIR/session-args"')
         share_setup = extract_launcher_section("VM_STORE_PATHS=(", "\nmapfile -t _claimed_cids")
@@ -118,42 +99,74 @@ class LauncherOptionTests(unittest.TestCase):
             + extract_launcher_section("declare -A _graft_modes=()", "\nHOSTFWDS=()")
         )
 
-        script = (
-            "set -euo pipefail\n"
-            'ROLE="project"\nPROG="test-vm"\nMOUNT_PROJECT="0"\n'
-            f'LAUNCH_EXTENSION="{extension}"\n'
-            f'PROJECT=""\nLAUNCH_CWD="{launch_cwd}"\n'
-            f'VM_DIR="{vm_dir}"\nDATA_DIR="{data_dir}"\nRUN_BASE="{self.base}"\n'
-            f'ENV_FILE="{data_dir}/env"\n: > "$ENV_FILE"\n'
-            'TI_ROOT=""\nCONFIG_MOUNTS=()\nCONFIG_PATHS=()\nAUX_FOLDERS=()\n'
-            + helpers
-            + "\n"
-            + env_helpers
-            + "\n"
-            + share_setup
-            + "\n"
-            + rules_and_mounts
-        )
-        result = subprocess.run(
-            ["bash", "-c", script],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            ext_args.read_text().splitlines(),
-            [str(launch_cwd), str(vm_dir), str(data_dir)],
-        )
-        env_text = (data_dir / "env").read_text()
-        self.assertNotIn("ISOLATED_VM_PROJECT_DIR", env_text)
-        self.assertIn("EXT_VAR='from-ext'", env_text)
-        rules_text = (vm_dir / "namespace-rules").read_text()
-        self.assertNotIn(str(launch_cwd), rules_text)
-        self.assertIn(str(ext_share), rules_text)
-        mounts_text = (data_dir / "voidport-mounts").read_text()
-        self.assertNotIn(str(launch_cwd), mounts_text)
-        self.assertIn(f"{ext_share} /mnt/ext cached directory ro", mounts_text)
+        for mount_project in ("0", "1"):
+            with self.subTest(mount_project=mount_project):
+                case_dir = self.base / f"ext-mount-{mount_project}"
+                launch_cwd = case_dir / "caller-cwd"
+                ext_share = case_dir / "ext-share"
+                vm_dir = case_dir / "vm"
+                data_dir = vm_dir / "data"
+                launch_cwd.mkdir(parents=True)
+                ext_share.mkdir()
+                data_dir.mkdir(parents=True)
+
+                ext_args = case_dir / "ext-args"
+                ext_guest_cwd = case_dir / "ext-guest-cwd"
+                extension = case_dir / "extension.sh"
+                extension.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f'printf "%s\\n" "$@" > {ext_args}\n'
+                    f'printf "%s\\n" "${{ISOLATED_VM_GUEST_CWD-unset}}" > {ext_guest_cwd}\n'
+                    f'printf "share\\t%s\\t%s\\tro\\t%s\\n" "{ext_share}" "/mnt/ext" "{ext_share}"\n'
+                    'printf "env\\tEXT_VAR\\tfrom-ext\\n"\n'
+                )
+                extension.chmod(0o755)
+
+                project = str(launch_cwd) if mount_project == "1" else ""
+                script = (
+                    "set -euo pipefail\n"
+                    f'ROLE="project"\nPROG="test-vm"\nMOUNT_PROJECT="{mount_project}"\n'
+                    f'LAUNCH_EXTENSION="{extension}"\n'
+                    f'PROJECT="{project}"\nLAUNCH_CWD="{launch_cwd}"\n'
+                    f'VM_DIR="{vm_dir}"\nDATA_DIR="{data_dir}"\nRUN_BASE="{case_dir}"\n'
+                    f'ENV_FILE="{data_dir}/env"\n: > "$ENV_FILE"\n'
+                    'TI_ROOT=""\nCONFIG_MOUNTS=()\nCONFIG_PATHS=()\nAUX_FOLDERS=()\n'
+                    + helpers
+                    + "\n"
+                    + env_helpers
+                    + "\n"
+                    + share_setup
+                    + "\n"
+                    + rules_and_mounts
+                )
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    ext_args.read_text().splitlines(),
+                    [str(launch_cwd), str(vm_dir), str(data_dir)],
+                )
+                expected_guest_cwd = str(launch_cwd) if mount_project == "1" else "/root"
+                self.assertEqual(ext_guest_cwd.read_text().strip(), expected_guest_cwd)
+                env_text = (data_dir / "env").read_text()
+                self.assertIn("EXT_VAR='from-ext'", env_text)
+                rules_text = (vm_dir / "namespace-rules").read_text()
+                self.assertIn(str(ext_share), rules_text)
+                mounts_text = (data_dir / "voidport-mounts").read_text()
+                self.assertIn(f"{ext_share} /mnt/ext cached directory ro", mounts_text)
+                if mount_project == "1":
+                    self.assertIn(f"ISOLATED_VM_PROJECT_DIR='{launch_cwd}'", env_text)
+                    self.assertIn(str(launch_cwd), rules_text)
+                    self.assertIn(f"{launch_cwd} {launch_cwd} cached directory rw", mounts_text)
+                else:
+                    self.assertNotIn("ISOLATED_VM_PROJECT_DIR", env_text)
+                    self.assertNotIn(str(launch_cwd), rules_text)
+                    self.assertNotIn(str(launch_cwd), mounts_text)
 
     def test_writable_store_disabled_rejects_store_rw_gb_without_creating_image(self):
         vm_dir = self.base / "vm"
