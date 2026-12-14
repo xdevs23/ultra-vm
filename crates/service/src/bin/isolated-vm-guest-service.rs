@@ -169,14 +169,9 @@ fn serve_management(shutdown_replies: Arc<Mutex<()>>) {
     let protection = Protection::from_env()
         .inspect_err(|error| log!("no process will be stopped for the host: {error}"))
         .ok();
-    let cleaner = Tools::from_env()
-        .inspect_err(|error| log!("no storage is ever cleaned up: {error}"))
-        .ok()
-        .and_then(|tools| {
-            Cleaner::spawn(tools, deliver_cleanup_reports())
-                .inspect_err(|error| log!("cannot start the cleanup worker: {error}"))
-                .ok()
-        });
+    let cleaner = Cleaner::spawn(Tools::from_env(), deliver_cleanup_reports())
+        .inspect_err(|error| log!("cannot start the cleanup worker: {error}"))
+        .ok();
     let commands = Arc::new(Commands::new(
         ThisGuest {
             protection,

@@ -93,19 +93,21 @@ let
 
     ${loadEnv}
 
-    if ! ${pkgs.util-linux}/bin/mountpoint -q /root; then
-      mkdir -p /nix/.rw-store/root
-      cp -a /root/. /nix/.rw-store/root/ 2>/dev/null || true
-      chmod 700 /nix/.rw-store/root
-      ${pkgs.util-linux}/bin/mount --bind /nix/.rw-store/root /root
-    fi
+    ${lib.optionalString cfg.writableStore ''
+      if ! ${pkgs.util-linux}/bin/mountpoint -q /root; then
+        mkdir -p /nix/.rw-store/root
+        cp -a /root/. /nix/.rw-store/root/ 2>/dev/null || true
+        chmod 700 /nix/.rw-store/root
+        ${pkgs.util-linux}/bin/mount --bind /nix/.rw-store/root /root
+      fi
 
-    if ! ${pkgs.util-linux}/bin/mountpoint -q /tmp; then
-      mkdir -p /nix/.rw-store/tmp
-      cp -a /tmp/. /nix/.rw-store/tmp/ 2>/dev/null || true
-      chmod 1777 /nix/.rw-store/tmp
-      ${pkgs.util-linux}/bin/mount --bind /nix/.rw-store/tmp /tmp
-    fi
+      if ! ${pkgs.util-linux}/bin/mountpoint -q /tmp; then
+        mkdir -p /nix/.rw-store/tmp
+        cp -a /tmp/. /nix/.rw-store/tmp/ 2>/dev/null || true
+        chmod 1777 /nix/.rw-store/tmp
+        ${pkgs.util-linux}/bin/mount --bind /nix/.rw-store/tmp /tmp
+      fi
+    ''}
 
     if [ -n "''${ISOLATED_VM_HOSTNAME:-}" ]; then
       echo "$ISOLATED_VM_HOSTNAME" > /proc/sys/kernel/hostname
@@ -465,6 +467,10 @@ let
     _elapsed="$(( $(date +%s) - _start ))"
 
     if [ "$_rc" -ne 0 ] && [ "$_elapsed" -lt 10 ]; then
+      if [ "''${ISOLATED_VM_DETACHED:-0}" = 1 ]; then
+        echo "${cfg.session.name} exited immediately with status $_rc in detached mode — powering off the VM."
+        exec ${pkgs.systemd}/bin/systemctl poweroff
+      fi
       echo "${cfg.session.name} exited immediately with status $_rc — dropping to a shell so this can be"
       echo "diagnosed (run '${cfg.session.name}' to retry, or 'systemctl poweroff' to stop the VM)."
       exec ${pkgs.bashInteractive}/bin/bash -l
@@ -519,9 +525,11 @@ in
       default = [
         builtins.storeDir
         cfg.hostStore
-        config.microvm.writableStoreOverlay
-      ];
-      defaultText = lib.literalExpression "[ builtins.storeDir config.isolatedVm.hostStore config.microvm.writableStoreOverlay ]";
+      ]
+      ++ lib.optional (
+        cfg.writableStore && config.microvm.writableStoreOverlay != null
+      ) config.microvm.writableStoreOverlay;
+      defaultText = lib.literalExpression "[ builtins.storeDir config.isolatedVm.hostStore ] ++ lib.optional (config.isolatedVm.writableStore && config.microvm.writableStoreOverlay != null) config.microvm.writableStoreOverlay";
       readOnly = true;
       description = "Paths that make up the Nix store of the VM. No share may be mounted at, beneath or above one of them.";
     };
@@ -587,9 +595,28 @@ in
       default = true;
       description = "Install git and GnuPG and configure host git/GPG signing inside the guest.";
     };
+
+    project.mount = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Whether the ultra-vm host launcher mounts the host working directory into the guest as the project directory.";
+    };
+
+    writableStore = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Attach a writable ext4 volume for /nix/.rw-store and disk-backed guest state.";
+    };
   };
 
   config = {
+    assertions = [
+      {
+        assertion = cfg.writableStore == (config.microvm.writableStoreOverlay != null);
+        message = "isolatedVm.writableStore and microvm.writableStoreOverlay must stay consistent.";
+      }
+    ];
+
     networking.hostName = lib.mkDefault "isolated-vm";
 
     boot.kernelPackages = lib.mkDefault pkgs.linuxPackages_latest;
@@ -616,14 +643,14 @@ in
 
       shares = [ ];
 
-      volumes = [
+      volumes = lib.optionals cfg.writableStore [
         {
           mountPoint = "/nix/.rw-store";
           image = "store-rw.img";
           size = 262144;
         }
       ];
-      writableStoreOverlay = "/nix/.rw-store";
+      writableStoreOverlay = lib.mkIf cfg.writableStore "/nix/.rw-store";
 
       mem = 4096;
       vcpu = 4;
@@ -676,15 +703,16 @@ in
       };
     };
 
-    fileSystems.${runtimeDir} = {
-      device = runtimeTag;
-      fsType = "9p";
-      options = runtimeMountOptions ++ [ "x-systemd.after=systemd-modules-load.service" ];
+    fileSystems = {
+      ${runtimeDir} = {
+        device = runtimeTag;
+        fsType = "9p";
+        options = runtimeMountOptions ++ [ "x-systemd.after=systemd-modules-load.service" ];
+      };
+    }
+    // lib.optionalAttrs (cfg.writableStore && config.microvm.writableStoreOverlay != null) {
+      ${config.microvm.writableStoreOverlay}.options = [ "noatime" ];
     };
-
-    fileSystems.${config.microvm.writableStoreOverlay}.options = [ "noatime" ];
-
-    fileSystems.${builtins.storeDir}.overlay.lowerdir = lib.mkForce [ cfg.hostStore ];
 
     systemd.units."${utils.escapeSystemdPath cfg.hostStore}.mount.d/10-keep-on-shutdown.conf".text = ''
       [Unit]
@@ -753,13 +781,13 @@ in
 
     systemd.tmpfiles.rules = [
       "d /run/wlproxy 0700 root root -"
-      "d /nix/.rw-store/build 0755 root root -"
       "d ${rootRuntimeDir} 0700 root root -"
       "d /tmp/.X11-unix 1777 root root -"
     ]
+    ++ lib.optional cfg.writableStore "d /nix/.rw-store/build 0755 root root -"
     ++ lib.optional cfg.display.enable "f /var/lib/systemd/linger/root 0644 root root -";
 
-    systemd.services.isolated-vm-trim = {
+    systemd.services.isolated-vm-trim = lib.mkIf cfg.writableStore {
       description = "isolated-vm disk trim";
       unitConfig.RequiresMountsFor = [ "/nix/.rw-store" ];
       serviceConfig = {
@@ -768,7 +796,7 @@ in
       };
     };
 
-    systemd.timers.isolated-vm-trim = {
+    systemd.timers.isolated-vm-trim = lib.mkIf cfg.writableStore {
       description = "isolated-vm disk trim";
       wantedBy = [ "timers.target" ];
       timerConfig = {
@@ -781,21 +809,25 @@ in
     systemd.services.isolated-vm-guest-service = {
       description = "isolated-vm guest management service";
       wantedBy = [ "multi-user.target" ];
-      environment = reportVariables // {
-        ISOLATED_VM_SESSION_SOCKET = sessionSocket;
-        ISOLATED_VM_SESSION_START = "${sessionStart}";
-        ISOLATED_VM_SESSION_TOKEN = "${runtimeDir}/session-token";
-        ISOLATED_VM_CLIPBOARD_SOCKET = "/run/wlproxy/wlproxy.sock";
-        ISOLATED_VM_STORE_VOLUME = config.microvm.writableStoreOverlay;
-        ISOLATED_VM_NIX = "${config.nix.package}/bin/nix";
-        ISOLATED_VM_TRIM = "${trimScript}";
-        ISOLATED_VM_SYSTEMCTL = "${config.systemd.package}/bin/systemctl";
-        ISOLATED_VM_SESSION_PROGRAMS = lib.concatStringsSep ":" cfg.session.programs;
-        ISOLATED_VM_PROTECTED_PACKAGES = lib.concatStringsSep ":" [
-          "${voidport}"
-          "${config.services.openssh.package}"
-        ];
-      };
+      environment =
+        reportVariables
+        // {
+          ISOLATED_VM_SESSION_SOCKET = sessionSocket;
+          ISOLATED_VM_SESSION_START = "${sessionStart}";
+          ISOLATED_VM_SESSION_TOKEN = "${runtimeDir}/session-token";
+          ISOLATED_VM_CLIPBOARD_SOCKET = "/run/wlproxy/wlproxy.sock";
+          ISOLATED_VM_SYSTEMCTL = "${config.systemd.package}/bin/systemctl";
+          ISOLATED_VM_SESSION_PROGRAMS = lib.concatStringsSep ":" cfg.session.programs;
+          ISOLATED_VM_PROTECTED_PACKAGES = lib.concatStringsSep ":" [
+            "${voidport}"
+            "${config.services.openssh.package}"
+          ];
+        }
+        // lib.optionalAttrs (cfg.writableStore && config.microvm.writableStoreOverlay != null) {
+          ISOLATED_VM_NIX = "${config.nix.package}/bin/nix";
+          ISOLATED_VM_STORE_VOLUME = config.microvm.writableStoreOverlay;
+          ISOLATED_VM_TRIM = "${trimScript}";
+        };
       serviceConfig = {
         ExecStart = "${stack.service}/bin/isolated-vm-guest-service";
         Restart = "always";
@@ -933,8 +965,8 @@ in
       ];
       unitConfig.RequiresMountsFor = [
         runtimeDir
-        "/nix/.rw-store"
-      ];
+      ]
+      ++ lib.optional cfg.writableStore "/nix/.rw-store";
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${setupScript}";
@@ -1027,14 +1059,16 @@ in
         }
       );
 
+    nix.enable = lib.mkDefault cfg.writableStore;
+
     nix.settings.experimental-features = [
       "nix-command"
       "flakes"
     ];
 
-    nix.settings.build-dir = "/nix/.rw-store/build";
+    nix.settings.build-dir = lib.mkIf cfg.writableStore "/nix/.rw-store/build";
 
-    systemd.services.isolated-vm-nix-db = lib.mkIf config.nix.enable {
+    systemd.services.isolated-vm-nix-db = lib.mkIf (config.nix.enable && cfg.writableStore) {
       description = "Register the store paths of the VM closure";
       unitConfig.RequiresMountsFor = [
         runtimeDir

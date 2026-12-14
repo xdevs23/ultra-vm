@@ -4,6 +4,8 @@ ROLE="@role@"
 PROG="@name@"
 LAUNCH_EXTENSION="@launchExtension@"
 ENABLE_GIT="@enableGit@"
+MOUNT_PROJECT="@mountProject@"
+WRITABLE_STORE="@writableStore@"
 AUX_NAME=""
 AUX_PORT=""
 AUX_FILE_PORT=""
@@ -43,12 +45,22 @@ check_path() {
 }
 
 PROJECT=""
+LAUNCH_CWD=""
 if [ "$ROLE" = project ]; then
-  PROJECT="$(pwd -P)"
-  check_path "$PROJECT" "project path"
-  if [ "$PROJECT" = "/" ] || [ "$PROJECT" = "$HOME" ]; then
-    echo "$PROG: ERROR: refusing to isolate '$PROJECT' — run from a project directory." >&2
-    exit 1
+  _raw_cwd="$(pwd -P; printf x)"
+  LAUNCH_CWD="${_raw_cwd%$'\n'x}"
+  case "$LAUNCH_CWD" in
+    *[[:cntrl:]]*)
+      echo "$PROG: ERROR: working directory contains control characters." >&2
+      exit 1 ;;
+  esac
+  if [ "$MOUNT_PROJECT" = 1 ]; then
+    PROJECT="$LAUNCH_CWD"
+    check_path "$PROJECT" "project path"
+    if [ "$PROJECT" = "/" ] || [ "$PROJECT" = "$HOME" ]; then
+      echo "$PROG: ERROR: refusing to isolate '$PROJECT' — run from a project directory." >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -201,6 +213,18 @@ case "$DISPLAY_POLICY" in
     exit 1 ;;
 esac
 
+DETACH=0
+case "${ISOLATED_VM_DETACH:-0}" in
+  1|true) DETACH=1 ;;
+  0|false) ;;
+  *)
+    echo "$PROG: ERROR: ISOLATED_VM_DETACH must be 0, 1, false, or true." >&2
+    exit 1 ;;
+esac
+if [ "$ROLE" = project ] && [ "$DETACH" = 1 ]; then
+  emit_env ISOLATED_VM_DETACHED 1
+fi
+
 _cv_id="$(od -An -tx1 -N6 /dev/urandom 2>/dev/null | tr -d ' \n')"
 [ -n "$_cv_id" ] || _cv_id="$(printf '%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM")"
 _cv_host="$(cat /proc/sys/kernel/hostname 2>/dev/null || true)"
@@ -305,11 +329,13 @@ fi
 
 EXTENSION_RULES=()
 if [ "$ROLE" = project ]; then
-  add_share "$PROJECT" "$PROJECT" rw
-  emit_env ISOLATED_VM_PROJECT_DIR "$PROJECT"
+  if [ "$MOUNT_PROJECT" = 1 ]; then
+    add_share "$PROJECT" "$PROJECT" rw
+    emit_env ISOLATED_VM_PROJECT_DIR "$PROJECT"
+  fi
 
   if [ -n "$LAUNCH_EXTENSION" ]; then
-    _extension_lines="$("$LAUNCH_EXTENSION" "$PROJECT" "$VM_DIR" "$DATA_DIR")" || {
+    _extension_lines="$("$LAUNCH_EXTENSION" "$LAUNCH_CWD" "$VM_DIR" "$DATA_DIR")" || {
       echo "$PROG: ERROR: the launch extension $LAUNCH_EXTENSION failed." >&2
       exit 1
     }
@@ -640,6 +666,10 @@ QEMU_ARGS="$VM_DIR/qemu-args"
 } > "$QEMU_ARGS"
 
 if [ -n "${ISOLATED_VM_STORE_RW_GB-}" ]; then
+  if [ "$WRITABLE_STORE" != 1 ]; then
+    echo "$PROG: ERROR: ISOLATED_VM_STORE_RW_GB cannot be used when writableStore is disabled." >&2
+    exit 1
+  fi
   case "$ISOLATED_VM_STORE_RW_GB" in
     ''|*[!0-9]*)
       echo "$PROG: ERROR: ISOLATED_VM_STORE_RW_GB must be a plain number of gigabytes." >&2
@@ -664,10 +694,15 @@ SHARE_LISTEN="127.0.0.1:0"
 [ "$ROLE" = auxiliary ] && SHARE_LISTEN="0.0.0.0:$AUX_FILE_PORT"
 EXPORT_RECORD=()
 [ "$ROLE" = auxiliary ] && EXPORT_RECORD=("$RUN_BASE/auxiliaries/$AUX_NAME/exports.json")
-echo "$PROG: booting ${AUX_NAME:-$PROJECT} (id $VM_ID) ..." >&2
+_boot_target="${AUX_NAME:-$PROJECT}"
+if [ -n "$_boot_target" ]; then
+  echo "$PROG: booting $_boot_target (id $VM_ID) ..." >&2
+else
+  echo "$PROG: booting (id $VM_ID) ..." >&2
+fi
 setsid @supervise@ \
   "$VM_DIR" "$DATA_DIR" "$RUNNER" \
-  "$RUN_BASE/vms/$VM_ID.json" "$VM_ID" "$PROJECT" "$VSOCK_CID" \
+  "$RUN_BASE/vms/$VM_ID.json" "$VM_ID" "${PROJECT:-$PROG}" "$VSOCK_CID" \
   "$HOSTDO_PORT" "$NAMESPACE" "$STORE_NAMESPACE" "$ROLE" "$SHARE_PORT" "$SHARE_LISTEN" \
   "$DISPLAY_PORT" "$DISPLAY_POLICY" \
   ${EXPORT_RECORD[@]+"${EXPORT_RECORD[@]}"} \
@@ -698,8 +733,12 @@ if [ ! -S "$VM_DIR/control.socket" ]; then
 fi
 
 REGISTRY_FILE="$RUN_BASE/vms/$VM_ID.json"
+_project_json=""
+if [ -n "$PROJECT" ]; then
+  _project_json="\"project\":\"$PROJECT\","
+fi
 cat > "$REGISTRY_FILE" <<EOF
-{"id":"$VM_ID","launcher":"$PROG","project":"$PROJECT","name":"$AUX_NAME","pid":$VM_PID,"vmDir":"$VM_DIR","control":"$VM_DIR/control.socket","sshHost":"$SSH_HOST","voidportControl":"$VOIDPORT_CTL","fileServer":"@fileServer@","voidportNamespace":"$NAMESPACE","vsockCid":$VSOCK_CID}
+{"id":"$VM_ID","launcher":"$PROG",${_project_json}"name":"$AUX_NAME","pid":$VM_PID,"vmDir":"$VM_DIR","control":"$VM_DIR/control.socket","sshHost":"$SSH_HOST","voidportControl":"$VOIDPORT_CTL","fileServer":"@fileServer@","voidportNamespace":"$NAMESPACE","vsockCid":$VSOCK_CID}
 EOF
 
 for _ in $(seq 1 100); do
@@ -777,16 +816,44 @@ if [ -n "$SSH_UP" ]; then
   echo "$PROG: waiting for the guest to mount its filesystems ..." >&2
   _mounted=""
   for _ in $(seq 1 60); do
-    if ssh "${SSH_BASE[@]}" -o ConnectTimeout=4 "root@$SSH_HOST" \
-         "test -d $(printf '%q' "$PROJECT") && mountpoint -q $(printf '%q' "$PROJECT")" 2>/dev/null; then
-      _mounted=1
-      break
+    if [ "$MOUNT_PROJECT" = 1 ]; then
+      if ssh "${SSH_BASE[@]}" -o ConnectTimeout=4 "root@$SSH_HOST" \
+           "test -d $(printf '%q' "$PROJECT") && mountpoint -q $(printf '%q' "$PROJECT")" 2>/dev/null; then
+        _mounted=1
+        break
+      fi
+    else
+      _svc_out="$(ssh "${SSH_BASE[@]}" -o ConnectTimeout=4 "root@$SSH_HOST" \
+        'systemctl show -p ActiveState -p Result --value isolated-vm-voidport.service' 2>/dev/null || true)"
+      _svc_state="" _svc_result=""
+      {
+        IFS= read -r _svc_state || true
+        IFS= read -r _svc_result || true
+      } <<< "$_svc_out"
+      case "$_svc_state:$_svc_result" in
+        active:*)
+          _mounted=1
+          break
+          ;;
+        failed:*)
+          break
+          ;;
+        *:""|*:success)
+          ;;
+        *)
+          break
+          ;;
+      esac
     fi
     kill -0 "$VM_PID" 2>/dev/null || break
     sleep 2
   done
   if [ -z "$_mounted" ]; then
-    echo "$PROG: ERROR: the guest never mounted $PROJECT." >&2
+    if [ "$MOUNT_PROJECT" = 1 ]; then
+      echo "$PROG: ERROR: the guest never mounted $PROJECT." >&2
+    else
+      echo "$PROG: ERROR: the guest never finished mounting its filesystems." >&2
+    fi
     echo "  --- file server ---" >&2
     @fileServer@ log 15 >&2
     echo "  --- guest mount service and kernel log ---" >&2
@@ -794,6 +861,18 @@ if [ -n "$SSH_UP" ]; then
       'journalctl -u isolated-vm-voidport --no-pager -n 25; journalctl -k --grep voidport --no-pager -n 10 || true' >&2 2>/dev/null \
       || echo "  (could not reach the guest to read them)" >&2
     exit 1
+  fi
+
+  if [ "$DETACH" = 1 ]; then
+    if ! ssh "${SSH_BASE[@]}" -o ConnectTimeout=4 "root@$SSH_HOST" \
+         'systemctl start --no-block isolated-vm-session.service' 2>/dev/null; then
+      echo "$PROG: ERROR: failed to start the guest session." >&2
+      exit 1
+    fi
+    : > "$VM_DIR/handed-off"
+    HANDOFF=1
+    echo "$PROG: running detached (attach with 'isolated-vm-attach $VM_ID', stop with 'isolated-vm-manager stop $VM_ID')" >&2
+    exit 0
   fi
 
   : > "$VM_DIR/handed-off"

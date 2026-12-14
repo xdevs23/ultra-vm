@@ -203,8 +203,9 @@
               runner = nixos.config.microvm.declaredRunner;
               inherit regInfo;
               storePaths = "${regInfo}/store-paths";
-              inherit (nixos.config.isolatedVm) hostStore reservedPaths;
+              inherit (nixos.config.isolatedVm) hostStore reservedPaths writableStore;
               gitEnabled = nixos.config.isolatedVm.git.enable;
+              mountProject = nixos.config.isolatedVm.project.mount;
             };
 
           toolset =
@@ -213,10 +214,14 @@
               legacyConfigNames ? [ ],
               defaultDisplayPolicy ? "off",
               enableGit ? true,
+              mountProject ? true,
+              writableStore ? true,
             }:
             let
               toolsetDefaultDisplayPolicy = assertDisplayPolicy defaultDisplayPolicy;
               toolsetEnableGit = assertBool "enableGit" enableGit;
+              toolsetMountProject = assertBool "mountProject" mountProject;
+              toolsetWritableStore = assertBool "writableStore" writableStore;
               configTool = pkgs.writeShellScriptBin "isolated-vm-config" ''
                 exec ${pkgs.python3}/bin/python3 ${./host/agent-config.py} \
                   ${
@@ -270,6 +275,8 @@
                 }:
                 let
                   checkedEnableGit = assertBool "enableGit" enableGit;
+                  mountProject = assertBool "mountProject" guest.mountProject;
+                  writableStore = assertBool "writableStore" guest.writableStore;
                 in
                 substituted {
                   inherit name;
@@ -296,6 +303,8 @@
                     "@launchExtension@" = launchExtension;
                     "@defaultDisplayPolicy@" = assertDisplayPolicy defaultDisplayPolicy;
                     "@enableGit@" = if checkedEnableGit then "1" else "0";
+                    "@mountProject@" = if mountProject then "1" else "0";
+                    "@writableStore@" = if writableStore then "1" else "0";
                     "@runner@" = "${guest.runner}";
                     "@regInfo@" = "${guest.regInfo}";
                     "@storePaths@" = guest.storePaths;
@@ -326,13 +335,23 @@
                   launchExtension ? null,
                   defaultDisplayPolicy ? toolsetDefaultDisplayPolicy,
                   enableGit ? toolsetEnableGit,
+                  mountProject ? toolsetMountProject,
+                  writableStore ? toolsetWritableStore,
                 }:
                 let
                   checkedDisplayPolicy = assertDisplayPolicy defaultDisplayPolicy;
                   checkedEnableGit = assertBool "enableGit" enableGit;
+                  checkedMountProject = assertBool "mountProject" mountProject;
+                  checkedWritableStore = assertBool "writableStore" writableStore;
                   built = guest {
                     guestModules = [
-                      { isolatedVm.git.enable = lib.mkDefault checkedEnableGit; }
+                      {
+                        isolatedVm = {
+                          git.enable = lib.mkDefault checkedEnableGit;
+                          project.mount = lib.mkDefault checkedMountProject;
+                          writableStore = lib.mkDefault checkedWritableStore;
+                        };
+                      }
                     ]
                     ++ guestModules;
                     inherit specialArgs;
@@ -391,8 +410,10 @@
       packages = lib.mapAttrs (_: built: built.packages) perSystem;
 
       nixosModules.guest = {
+        disabledModules = [ "${microvm}/nixos-modules/microvm/mounts.nix" ];
         imports = [
           voidport.nixosModules.guest
+          ./guest/mounts.nix
           ./guest/module.nix
         ];
       };

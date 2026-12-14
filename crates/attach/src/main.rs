@@ -26,9 +26,19 @@ fn main() {
         eprintln!("usage: isolated-vm-attach <vm-id|project-path|auxiliary-name>");
         std::process::exit(2);
     };
-    let Some(vm) = registry::find(&spec) else {
-        eprintln!("isolated-vm-attach: no such VM: {spec}");
-        std::process::exit(1);
+    let vm = match registry::find(&spec) {
+        Ok(vm) => vm,
+        Err(vm_registry::MatchError::NotFound) => {
+            eprintln!("isolated-vm-attach: no such VM: {spec}");
+            std::process::exit(1);
+        }
+        Err(vm_registry::MatchError::Ambiguous(ids)) => {
+            eprintln!(
+                "isolated-vm-attach: '{spec}' matches multiple VMs: {}",
+                ids.join(", ")
+            );
+            std::process::exit(1);
+        }
     };
     let log = ExitLog::in_vm_dir(&vm.vm_dir);
     log.clone().record_panics();

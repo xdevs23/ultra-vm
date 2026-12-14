@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub struct Vm {
     pub id: String,
     pub launcher: String,
+    #[serde(default)]
     pub project: String,
     #[serde(default)]
     pub name: String,
@@ -43,9 +44,10 @@ impl Vm {
     }
 }
 
-pub fn find(spec: &str) -> Option<Vm> {
-    let entries = fs::read_dir(vm_registry::directory()).ok()?;
-    entries
+pub fn find(spec: &str) -> Result<Vm, vm_registry::MatchError> {
+    let entries =
+        fs::read_dir(vm_registry::directory()).map_err(|_| vm_registry::MatchError::NotFound)?;
+    let vms = entries
         .flatten()
         .filter(|entry| {
             entry
@@ -53,11 +55,24 @@ pub fn find(spec: &str) -> Option<Vm> {
                 .extension()
                 .is_some_and(|extension| extension == "json")
         })
-        .filter_map(|entry| serde_json::from_slice::<Vm>(&fs::read(entry.path()).ok()?).ok())
-        .find(|vm| {
-            vm.id == spec
-                || vm.id.starts_with(spec)
-                || vm.project == spec
-                || (!vm.name.is_empty() && vm.name == spec)
-        })
+        .filter_map(|entry| serde_json::from_slice::<Vm>(&fs::read(entry.path()).ok()?).ok());
+    vm_registry::select(vms, spec, |vm| vm_registry::Identity {
+        id: &vm.id,
+        project: &vm.project,
+        name: &vm.name,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_registry_entry_when_project_is_omitted() {
+        let raw = r#"{"id":"abcd1234","launcher":"uvr-vm","name":"","vmDir":"/tmp/vm","vsockCid":42}"#;
+        let vm: Vm = serde_json::from_str(raw).expect("parse vm without project");
+        assert_eq!(vm.id, "abcd1234");
+        assert_eq!(vm.project, "");
+        assert_eq!(vm.what(), "uvr-vm");
+    }
 }

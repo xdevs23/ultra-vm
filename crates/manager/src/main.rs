@@ -28,6 +28,7 @@ use stop::{stop_vm, StopOutcome};
 struct RegistryEntry {
     id: String,
     launcher: String,
+    #[serde(default)]
     project: String,
     #[serde(default)]
     name: String,
@@ -51,10 +52,12 @@ struct RegistryEntry {
 
 impl RegistryEntry {
     fn label(&self) -> String {
-        if self.name.is_empty() {
-            format!("{} {}", self.launcher, self.project)
-        } else {
+        if !self.name.is_empty() {
             format!("auxiliary {}", self.name)
+        } else if self.project.is_empty() {
+            self.launcher.clone()
+        } else {
+            format!("{} {}", self.launcher, self.project)
         }
     }
 
@@ -453,13 +456,26 @@ fn format_display_status(status: ControlStatus) -> String {
     )
 }
 
-fn find_vm(spec: &str) -> Option<RegistryEntry> {
-    scan_registry().into_iter().find(|v| {
-        v.id == spec
-            || v.id.starts_with(spec)
-            || v.project == spec
-            || (!v.name.is_empty() && v.name == spec)
+fn find_vm(spec: &str) -> Result<RegistryEntry, vm_registry::MatchError> {
+    vm_registry::select(scan_registry(), spec, |vm| vm_registry::Identity {
+        id: &vm.id,
+        project: &vm.project,
+        name: &vm.name,
     })
+}
+
+fn resolve_vm(spec: &str) -> RegistryEntry {
+    match find_vm(spec) {
+        Ok(reg) => reg,
+        Err(vm_registry::MatchError::NotFound) => {
+            eprintln!("no such VM: {spec}");
+            std::process::exit(1);
+        }
+        Err(vm_registry::MatchError::Ambiguous(ids)) => {
+            eprintln!("'{spec}' matches multiple VMs: {}", ids.join(", "));
+            std::process::exit(1);
+        }
+    }
 }
 
 fn main() {
@@ -491,10 +507,7 @@ fn main() {
                 eprintln!("usage: grant <vm-id|project> <host-path>");
                 std::process::exit(2);
             };
-            let Some(reg) = find_vm(vm_spec) else {
-                eprintln!("no such VM: {vm_spec}");
-                std::process::exit(1);
-            };
+            let reg = resolve_vm(vm_spec);
             match hotplug_share(&reg, path) {
                 Ok(tag) => println!(
                     "granted as virtiofs tag {tag}; in the VM: mkdir -p {path} && mount -t virtiofs {tag} {path}\n\
@@ -513,10 +526,7 @@ fn main() {
                 eprintln!("usage: stop <vm-id|project|auxiliary-name>");
                 std::process::exit(2);
             };
-            let Some(reg) = find_vm(vm_spec) else {
-                eprintln!("no such VM: {vm_spec}");
-                std::process::exit(1);
-            };
+            let reg = resolve_vm(vm_spec);
             match stop_vm(&reg) {
                 Ok(outcome) => println!("{}", describe_stop(&reg.id, &outcome)),
                 Err(e) => {
@@ -530,10 +540,7 @@ fn main() {
                 eprintln!("usage: voidport-tui <vm-id|project>");
                 std::process::exit(2);
             };
-            let Some(reg) = find_vm(vm_spec) else {
-                eprintln!("no such VM: {vm_spec}");
-                std::process::exit(1);
-            };
+            let reg = resolve_vm(vm_spec);
             if reg.file_server.is_empty() {
                 eprintln!(
                     "{}: its registry entry names no file server tool, so this VM predates\n\
@@ -558,10 +565,7 @@ fn main() {
                 eprintln!("usage: shell <vm-id|project|auxiliary-name>");
                 std::process::exit(2);
             };
-            let Some(reg) = find_vm(vm_spec) else {
-                eprintln!("no such VM: {vm_spec}");
-                std::process::exit(1);
-            };
+            let reg = resolve_vm(vm_spec);
             match guest_login(&reg) {
                 Ok(mut ssh) => {
                     let err = ssh.exec();
@@ -587,10 +591,7 @@ fn main() {
                     std::process::exit(2);
                 }
             };
-            let Some(reg) = find_vm(vm_spec) else {
-                eprintln!("no such VM: {vm_spec}");
-                std::process::exit(1);
-            };
+            let reg = resolve_vm(vm_spec);
             let sock = Path::new(&reg.vm_dir).join("display-control.sock");
             match send_display_control(&sock, request) {
                 Ok(status) => println!("{}", format_display_status(status)),
@@ -712,5 +713,41 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_entry(project: &str, name: &str) -> RegistryEntry {
+        RegistryEntry {
+            id: "abcd1234".into(),
+            launcher: "isolated-vm".into(),
+            project: project.into(),
+            name: name.into(),
+            pid: 1,
+            vm_dir: "/tmp/vms/abcd1234".into(),
+            control: "/tmp/vms/abcd1234/control.socket".into(),
+            voidport_control: String::new(),
+            file_server: String::new(),
+            voidport_namespace: String::new(),
+            ssh_host: String::new(),
+            vsock_cid: 42,
+            file: PathBuf::from("/tmp/vms/abcd1234.json"),
+        }
+    }
+
+    #[test]
+    fn label_omits_trailing_space_when_project_is_empty() {
+        assert_eq!(sample_entry("", "").label(), "isolated-vm");
+        assert_eq!(
+            sample_entry("/srv/app", "").label(),
+            "isolated-vm /srv/app"
+        );
+        assert_eq!(sample_entry("", "builder").label(), "auxiliary builder");
+    }
+
+    #[test]
+    fn deserializes_registry_entry_when_project_is_omitted() {
+        let raw = r#"{"id":"abcd1234","launcher":"uvr-vm","name":"","pid":1,"vmDir":"/tmp/vms/abcd1234","control":"/tmp/vms/abcd1234/control.socket"}"#;
+        let entry: RegistryEntry = serde_json::from_str(raw).expect("parse entry without project");
+        assert_eq!(entry.project, "");
+        assert_eq!(entry.label(), "uvr-vm");
     }
 }

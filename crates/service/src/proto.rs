@@ -143,6 +143,7 @@ pub enum CleanupFailure {
         said: String,
     },
     MountsUnreadable,
+    StoreNotConfigured,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

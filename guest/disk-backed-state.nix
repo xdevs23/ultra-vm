@@ -1,4 +1,5 @@
 {
+  config,
   lib,
   pkgs,
   utils,
@@ -16,7 +17,7 @@ let
   source = directory: "${volume}${directory}";
   mountUnit = directory: "${utils.escapeSystemdPath directory}.mount";
 in
-{
+lib.mkIf config.isolatedVm.writableStore {
   fileSystems = lib.genAttrs directories (directory: {
     device = source directory;
     fsType = "none";

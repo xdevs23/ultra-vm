@@ -14,13 +14,34 @@ const NIX: &str = "ISOLATED_VM_NIX";
 const TRIM: &str = "ISOLATED_VM_TRIM";
 const STORE: &str = "ISOLATED_VM_STORE_VOLUME";
 
-pub struct Tools {
+pub struct StoreTools {
     nix: PathBuf,
     trim: PathBuf,
     store: PathBuf,
 }
 
-#[derive(Debug)]
+impl StoreTools {
+    pub fn from_env() -> Result<Self, Unset> {
+        Self::from_lookup(std::env::var_os)
+    }
+
+    fn from_lookup(mut lookup: impl FnMut(&'static str) -> Option<OsString>) -> Result<Self, Unset> {
+        let configured = |name: &'static str, lookup: &mut dyn FnMut(&'static str) -> Option<OsString>| {
+            lookup(name).map(PathBuf::from).ok_or(Unset(name))
+        };
+        Ok(StoreTools {
+            nix: configured(NIX, &mut lookup)?,
+            trim: configured(TRIM, &mut lookup)?,
+            store: configured(STORE, &mut lookup)?,
+        })
+    }
+}
+
+pub struct Tools {
+    store: Option<StoreTools>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct Unset(&'static str);
 
 impl fmt::Display for Unset {
@@ -40,6 +61,7 @@ enum CleanupError {
         said: String,
     },
     MountsUnreadable,
+    StoreNotConfigured,
 }
 
 impl From<CleanupError> for CleanupFailure {
@@ -59,12 +81,9 @@ impl From<CleanupError> for CleanupFailure {
                 said,
             },
             CleanupError::MountsUnreadable => CleanupFailure::MountsUnreadable,
+            CleanupError::StoreNotConfigured => CleanupFailure::StoreNotConfigured,
         }
     }
-}
-
-fn configured(name: &'static str) -> Result<PathBuf, Unset> {
-    std::env::var_os(name).map(PathBuf::from).ok_or(Unset(name))
 }
 
 fn run(program: &Path, args: &[OsString]) -> Result<(), CleanupError> {
@@ -90,16 +109,23 @@ fn run(program: &Path, args: &[OsString]) -> Result<(), CleanupError> {
 }
 
 impl Tools {
-    pub fn from_env() -> Result<Self, Unset> {
-        Ok(Tools {
-            nix: configured(NIX)?,
-            trim: configured(TRIM)?,
-            store: configured(STORE)?,
-        })
+    pub fn from_env() -> Self {
+        Self::from_lookup(std::env::var_os)
+    }
+
+    fn from_lookup(lookup: impl FnMut(&'static str) -> Option<OsString>) -> Self {
+        let store = StoreTools::from_lookup(lookup)
+            .inspect_err(|error| crate::log!("store garbage collection is disabled: {error}"))
+            .ok();
+        Tools { store }
     }
 
     fn collect_garbage(&self, max: Option<u64>) -> Result<CleanupOutcome, CleanupError> {
-        let before = Volume::read(self.store.clone());
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(CleanupError::StoreNotConfigured)?;
+        let before = Volume::read(store.store.clone());
         let limit = max
             .into_iter()
             .flat_map(|max| ["--max".into(), max.to_string().into()]);
@@ -107,17 +133,17 @@ impl Tools {
             .into_iter()
             .chain(limit)
             .collect();
-        run(&self.nix, &gc)?;
+        run(&store.nix, &gc)?;
         let failed = [
-            run(&self.nix, &["store".into(), "optimise".into()]),
-            run(&self.trim, &[]),
+            run(&store.nix, &["store".into(), "optimise".into()]),
+            run(&store.trim, &[]),
         ]
         .into_iter()
         .filter_map(|step| step.err().map(CleanupFailure::from))
         .collect();
         Ok(CleanupOutcome::Collected {
             before,
-            after: Volume::read(self.store.clone()),
+            after: Volume::read(store.store.clone()),
             failed,
         })
     }
@@ -226,5 +252,68 @@ impl Cleaner {
             Cleanup::CollectGarbage { .. } => self.store.start(cleanup),
             Cleanup::DeleteFilesInMemory { .. } => self.files_in_memory.start(cleanup),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::Space;
+
+    #[test]
+    fn store_tools_require_all_three_variables() {
+        let missing_store = StoreTools::from_lookup(|name| match name {
+            NIX => Some("/bin/nix".into()),
+            TRIM => Some("/bin/trim".into()),
+            _ => None,
+        });
+        assert_eq!(missing_store.err(), Some(Unset(STORE)));
+
+        let all_set = StoreTools::from_lookup(|name| match name {
+            NIX => Some("/bin/nix".into()),
+            TRIM => Some("/bin/trim".into()),
+            STORE => Some("/nix/.rw-store".into()),
+            _ => None,
+        });
+        assert!(all_set.is_ok());
+    }
+
+    #[test]
+    fn delete_files_in_memory_still_runs_without_store_volume() {
+        let tools = Tools::from_lookup(|name| match name {
+            NIX => Some("/bin/nix".into()),
+            TRIM => Some("/bin/trim".into()),
+            _ => None,
+        });
+        assert!(tools.store.is_none());
+        let outcome = tools.clean(&Cleanup::DeleteFilesInMemory {
+            used: 0,
+            memory: 1024,
+            down_to: u64::MAX,
+        });
+        assert!(
+            matches!(outcome, CleanupOutcome::Deleted { ref files, .. } if files.is_empty()),
+            "expected Deleted outcome with no files removed, got {outcome:?}",
+        );
+    }
+
+    #[test]
+    fn collect_garbage_fails_cleanly_without_store_volume() {
+        let tools = Tools::from_lookup(|_| None);
+        let outcome = tools.clean(&Cleanup::CollectGarbage {
+            space: Space::Vm,
+            volume: Volume {
+                path: "/nix/.rw-store".into(),
+                size: 100,
+                available: 5,
+            },
+            max: None,
+        });
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Failed {
+                failure: CleanupFailure::StoreNotConfigured,
+            }
+        );
     }
 }
