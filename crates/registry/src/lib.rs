@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod retention;
+
 use std::path::PathBuf;
 
+#[must_use]
 pub fn directory() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .filter(|value| !value.is_empty())
@@ -39,6 +42,12 @@ pub enum MatchError {
     Ambiguous(Vec<String>),
 }
 
+/// Select a single VM matching `spec` by exact identity or unique ID prefix.
+///
+/// # Errors
+///
+/// Returns [`MatchError::NotFound`] when no VM matches `spec`, or
+/// [`MatchError::Ambiguous`] with sorted matching IDs when more than one matches.
 pub fn select<T>(
     entries: impl IntoIterator<Item = T>,
     spec: &str,
@@ -57,7 +66,7 @@ pub fn select<T>(
             prefix.push((ident.id.to_owned(), entry));
         }
     }
-    let mut matches = if !exact.is_empty() { exact } else { prefix };
+    let mut matches = if exact.is_empty() { prefix } else { exact };
     match matches.len() {
         0 => Err(MatchError::NotFound),
         1 => Ok(matches.remove(0).1),

@@ -71,8 +71,8 @@ if [ ! -e /dev/kvm ]; then
   exit 1
 fi
 
-VM_ID="$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
 RUN_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/isolated-vm"
+check_path "$RUN_BASE" "runtime base dir"
 if [ -n "$AUX_NAME" ] && python3 -c '
 import glob, json, sys
 for f in glob.glob(sys.argv[1] + "/vms/*.json"):
@@ -86,17 +86,37 @@ sys.exit(1)
   echo "$PROG: ERROR: an auxiliary named $AUX_NAME is already running." >&2
   exit 1
 fi
-VM_DIR="$RUN_BASE/vms/$VM_ID"
+mkdir -p "$RUN_BASE/vms"
+chmod 700 "$RUN_BASE" "$RUN_BASE/vms"
+@vmLogs@ prune "$RUN_BASE/vms" || true
+
+VM_ID=""
+VM_DIR=""
+while :; do
+  VM_ID="$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
+  VM_DIR="$RUN_BASE/vms/$VM_ID"
+  if [ ! -e "$RUN_BASE/vms/$VM_ID.json" ] && mkdir -m 700 "$VM_DIR" 2>/dev/null; then
+    break
+  fi
+  if [ ! -e "$VM_DIR" ] && [ ! -L "$VM_DIR" ] && [ ! -e "$RUN_BASE/vms/$VM_ID.json" ]; then
+    echo "$PROG: ERROR: could not create VM directory '$VM_DIR'." >&2
+    exit 1
+  fi
+done
 DATA_DIR="$VM_DIR/data"
 check_path "$DATA_DIR" "runtime data dir"
-mkdir -p "$DATA_DIR" "$RUN_BASE/vms"
-chmod 700 "$RUN_BASE" "$VM_DIR" "$DATA_DIR"
+mkdir -m 700 "$DATA_DIR"
 
 REGISTRY_FILE=""
 HANDOFF=""
 SSH_UP=""
 VM_PID=""
+EXIT_REASON="boot-failed"
+CLEANING_UP=0
 cleanup() {
+  local rc=$?
+  CLEANING_UP=1
+  trap '' INT TERM
   [ -n "$HANDOFF" ] && return 0
   if [ -s "$VM_DIR/serial.log" ]; then
     echo "$PROG: guest boot failed — last serial log lines:" >&2
@@ -114,11 +134,26 @@ cleanup() {
     echo "$PROG: last supervisor log lines:" >&2
     tail -20 "$VM_DIR/supervise.log" >&2 || true
   fi
-  [ -n "$VM_PID" ] && kill -- "-$VM_PID" 2>/dev/null || true
-  rm -rf "$VM_DIR" 2>/dev/null || true
-  [ -n "$REGISTRY_FILE" ] && rm -f "$REGISTRY_FILE" 2>/dev/null || true
+  if [ -n "$VM_PID" ]; then
+    kill -- "-$VM_PID" 2>/dev/null || true
+    wait "$VM_PID" 2>/dev/null || true
+  fi
+  [ -n "$REGISTRY_FILE" ] && rm -f "$REGISTRY_FILE" || true
+  @vmLogs@ retain "$VM_DIR" \
+    --vm-id "$VM_ID" --project "$PROJECT" --role "$ROLE" \
+    --status "$rc" --reason "$EXIT_REASON" \
+    || rm -f "$VM_DIR/gc-root" || true
+}
+on_signal() {
+  local sig=$1
+  if [ "$CLEANING_UP" -eq 1 ]; then return 0; fi
+  trap '' INT TERM
+  EXIT_REASON="terminated"
+  exit $((128 + sig))
 }
 trap cleanup EXIT
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
 
 LAUNCHER="$(readlink -f "${BASH_SOURCE[0]}")"
 nix-store --realise "$(dirname "$(dirname "$LAUNCHER")")" \

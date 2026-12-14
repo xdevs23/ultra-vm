@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
+import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-SUPERVISOR = Path(__file__).resolve().parent.parent / "host" / "supervise.sh"
+if __package__:
+    from .vm_logs import resolve_vm_logs
+else:
+    from vm_logs import resolve_vm_logs
+
+ROOT = Path(__file__).resolve().parent.parent
+SUPERVISOR = ROOT / "host" / "supervise.sh"
 VOIDPORT_SOCKET = "keeper-test.sock"
 VOIDPORT_TAG = "voidport-test"
 VOIDPORT_QUEUES = "3"
@@ -16,6 +24,10 @@ VOIDPORT_DAX_WINDOW = str(64 * 1024 * 1024)
 
 
 class SuperviseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.vm_logs = resolve_vm_logs()
+
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(prefix="supervise-"))
         self.addCleanup(shutil.rmtree, self.base, True)
@@ -101,7 +113,8 @@ esac""")
     def supervise(self, hostdo_broker, file_server, host_service="true", gpu_relay=None,
                   socket_binder=None, voidport_keeper=None, stderr=subprocess.DEVNULL,
                   qemu_launch="exec", display_broker=None, display_host="/bin/display-host",
-                  bwrap="/bin/bwrap", display_port="", display_policy="off"):
+                  bwrap="/bin/bwrap", display_port="", display_policy="off",
+                  qemu_pre_command="", vm_logs=None):
         qemu = self.base / "qemu-system-x86"
         qemu.symlink_to(self.bash)
         runner = self.base / "runner" / "bin"
@@ -110,6 +123,7 @@ esac""")
         microvm.write_text(
             f"#!{self.bash}\n"
             f"if [ -S {VOIDPORT_SOCKET} ]; then echo bound; else echo unbound; fi > {self.qemu_saw}\n"
+            f"{qemu_pre_command}\n"
             f"{qemu_launch} {qemu} -c 'read -r _ < {self.vm_may_end}'\n"
         )
         microvm.chmod(0o755)
@@ -130,6 +144,7 @@ esac""")
             ("@displayHost@", str(display_host)),
             ("@bwrap@", str(bwrap)),
             ("@displayRedeemSocket@", "ftlproxy-display.sock"),
+            ("@vmLogs@", str(vm_logs or self.vm_logs)),
         ):
             script = script.replace(placeholder, command)
         if gpu_relay is not None:
@@ -504,6 +519,185 @@ exit 1""")
                 "--redeem-socket", str(self.vm / "ftlproxy-display.sock"),
             ],
         )
+
+    def test_a_handed_off_vm_retains_non_empty_logs_frees_artifacts_and_prunes_expired(self):
+        outside_target = self.base / "gc-target"
+        outside_target.write_text("store closure")
+        (self.vm / "gc-root").symlink_to(outside_target)
+        (self.vm / "store-rw.img").write_text("disk")
+        (self.vm / "qemu-args").write_text("-m\n512M\n")
+        (self.vm / "handed-off").touch()
+
+        vms_dir = self.base / "vms"
+        expired = vms_dir / "expired-vm"
+        expired.mkdir()
+        (expired / "serial.log").write_text("old boot log\n")
+        (expired / "exited.json").write_text(
+            json.dumps({"exited_at_epoch": 1_000_000_000})
+        )
+        fresh = vms_dir / "fresh-vm"
+        fresh.mkdir()
+        (fresh / "serial.log").write_text("recent boot log\n")
+        (fresh / "exited.json").write_text(
+            json.dumps({"exited_at_epoch": 4_000_000_000})
+        )
+
+        supervisor = self.supervise(
+            self.blocking_broker(),
+            self.blocking_file_server(),
+            qemu_pre_command="echo guest-serial-output",
+        )
+        with open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
+            vm_may_end.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+
+        self.assertTrue(self.vm.exists())
+        self.assertEqual((self.vm / "serial.log").read_text(), "guest-serial-output\n")
+        self.assertEqual((self.vm / "qemu-args").read_text(), "-m\n512M\n")
+        record = json.loads((self.vm / "exited.json").read_text())
+        self.assertEqual(record["vm_id"], "vm")
+        self.assertEqual(record["project"], str(self.base))
+        self.assertEqual(record["role"], "project")
+        self.assertEqual(record["exit_status"], 0)
+        self.assertEqual(record["reason"], "qemu-exit")
+        self.assertIsInstance(record["exited_at_epoch"], int)
+        self.assertTrue(record["exited_at"].endswith("Z"))
+
+        for removed in (
+            "gc-root",
+            "store-rw.img",
+            "data",
+            "hostdo",
+            "supervisor.pid",
+            "qemu.pid",
+            "handed-off",
+            VOIDPORT_SOCKET,
+            "hostdo.log",
+            "share-broker.log",
+        ):
+            self.assertFalse(
+                (self.vm / removed).exists() or (self.vm / removed).is_symlink(),
+                f"{removed} should have been removed",
+            )
+        self.assertFalse(self.registry.exists())
+        self.assertTrue(outside_target.exists())
+        self.assertFalse(expired.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_a_terminated_handed_off_vm_retains_logs_with_terminated_reason(self):
+        (self.vm / "qemu-args").write_text("-m\n512M\n")
+        (self.vm / "handed-off").touch()
+        service = self.stand_in("host-service", f"""
+echo started > {self.starts}
+read -r _ < {self.never_written}""")
+        supervisor = self.supervise(
+            self.blocking_broker(),
+            self.blocking_file_server(),
+            service,
+            qemu_pre_command="echo boot-before-term",
+        )
+        with open(self.starts, "r+b", buffering=0) as starts:
+            self.assertEqual(starts.readline(), b"started\n")
+            supervisor.terminate()
+            self.assertEqual(supervisor.wait(), 143)
+        self.assertTrue((self.vm / "serial.log").exists())
+        record = json.loads((self.vm / "exited.json").read_text())
+        self.assertEqual(record["reason"], "terminated")
+        self.assertEqual(record["exit_status"], 143)
+        self.assertFalse((self.vm / "supervisor.pid").exists())
+        self.assertFalse((self.vm / "qemu.pid").exists())
+        self.assertFalse((self.vm / "data").exists())
+
+    def test_voidport_keeper_failure_retains_keeper_log_and_reason(self):
+        (self.vm / "qemu-args").write_text("-m\n512M\n")
+        (self.vm / "handed-off").touch()
+        keeper_may_fail = self.fifo("keeper-may-fail-retain")
+        keeper = self.voidport_keeper(after_binding=f"""
+read -r _ < {keeper_may_fail}
+echo keeper-fatal-error >&2
+exit 3""")
+        service = self.stand_in("host-service", f"""
+echo started > {self.starts}
+read -r _ < {self.never_written}""")
+        supervisor = self.supervise(
+            self.blocking_broker(),
+            self.blocking_file_server(),
+            service,
+            voidport_keeper=keeper,
+        )
+        with open(self.starts, "r+b", buffering=0) as starts, \
+                open(keeper_may_fail, "r+b", buffering=0) as fail_keeper:
+            self.assertEqual(starts.readline(), b"started\n")
+            fail_keeper.write(b"\n")
+            self.assertEqual(supervisor.wait(), 3)
+        self.assertIn("keeper-fatal-error", (self.vm / "voidport-keeper.log").read_text())
+        record = json.loads((self.vm / "exited.json").read_text())
+        self.assertEqual(record["reason"], "voidport-keeper-exit")
+        self.assertEqual(record["exit_status"], 3)
+        self.assertFalse((self.vm / "data").exists())
+
+    def test_signal_during_reap_does_not_abort_gc_root_removal_or_log_retention(self):
+        outside_target = self.base / "gc-target-signal"
+        outside_target.write_text("store closure")
+        (self.vm / "gc-root").symlink_to(outside_target)
+        (self.vm / "handed-off").touch()
+
+        leave_entered = self.fifo("leave-entered")
+        leave_may_finish = self.fifo("leave-may-finish")
+        file_server = self.file_server(
+            keep=f"read -r _ < {self.never_written}",
+            leave=f"echo entered > {leave_entered}\nread -r _ < {leave_may_finish}",
+        )
+        supervisor = self.supervise(
+            self.blocking_broker(),
+            file_server,
+            qemu_pre_command="echo serial-before-signal",
+        )
+        with open(self.vm_may_end, "r+b", buffering=0) as vm_may_end, \
+                open(leave_entered, "r+b", buffering=0) as entered, \
+                open(leave_may_finish, "r+b", buffering=0) as finish:
+            vm_may_end.write(b"\n")
+            self.assertEqual(entered.readline(), b"entered\n")
+            supervisor.send_signal(signal.SIGINT)
+            supervisor.send_signal(signal.SIGTERM)
+            finish.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+
+        self.assertFalse((self.vm / "gc-root").exists() or (self.vm / "gc-root").is_symlink())
+        self.assertTrue(outside_target.exists())
+        self.assertEqual((self.vm / "serial.log").read_text(), "serial-before-signal\n")
+        record = json.loads((self.vm / "exited.json").read_text())
+        self.assertEqual(record["reason"], "qemu-exit")
+        self.assertEqual(record["exit_status"], 0)
+
+    def test_failing_vm_logs_still_releases_gc_root_and_preserves_logs(self):
+        outside_target = self.base / "gc-target-fallback"
+        outside_target.write_text("store closure")
+        (self.vm / "gc-root").symlink_to(outside_target)
+        (self.vm / "handed-off").touch()
+
+        failing_vm_logs = self.stand_in(
+            "failing-vm-logs",
+            "echo retain-boom >&2\nexit 1",
+        )
+        supervisor = self.supervise(
+            self.blocking_broker(),
+            self.blocking_file_server(),
+            stderr=subprocess.PIPE,
+            qemu_pre_command="echo some-serial-log",
+            vm_logs=failing_vm_logs,
+        )
+        with open(self.vm_may_end, "r+b", buffering=0) as vm_may_end:
+            vm_may_end.write(b"\n")
+            self.assertEqual(supervisor.wait(), 0)
+
+        reported = supervisor.stderr.read()
+        self.assertIn(b"retain-boom", reported)
+        self.assertTrue(self.vm.exists())
+        self.assertEqual((self.vm / "serial.log").read_text(), "some-serial-log\n")
+        self.assertFalse((self.vm / "gc-root").exists() or (self.vm / "gc-root").is_symlink())
+        self.assertTrue(outside_target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

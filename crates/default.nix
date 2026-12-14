@@ -116,4 +116,10 @@ in
     ];
     meta.mainProgram = "isolated-vm-manager";
   };
+
+  vm-logs = crate {
+    name = "isolated-vm-logs";
+    crates = [ "registry" ];
+    meta.mainProgram = "isolated-vm-logs";
+  };
 }

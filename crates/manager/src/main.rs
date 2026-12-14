@@ -3,6 +3,8 @@
 mod stop;
 
 use std::collections::HashSet;
+use std::error::Error;
+use std::fmt;
 use std::fs::{DirBuilder, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -23,6 +25,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use serde::Deserialize;
 use stop::{stop_vm, StopOutcome};
+use vm_registry::retention::{
+    ExitInfo, ExitReason, RetentionError, VmRole, DEFAULT_RETENTION, GC_ROOT_FILE,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 struct RegistryEntry {
@@ -65,6 +70,24 @@ impl RegistryEntry {
         let vm_dir = Path::new(&self.vm_dir);
         (vm_dir.parent() == Some(registry_dir)).then_some(vm_dir)
     }
+
+    fn role(&self) -> VmRole {
+        if self.name.is_empty() {
+            VmRole::Project
+        } else {
+            VmRole::Auxiliary
+        }
+    }
+
+    fn exit_info(&self, reason: ExitReason) -> ExitInfo {
+        ExitInfo {
+            vm_id: self.id.clone(),
+            project: (!self.project.is_empty()).then(|| self.project.clone()),
+            role: Some(self.role()),
+            exit_status: None,
+            reason,
+        }
+    }
 }
 
 fn pid_alive(pid: i32) -> bool {
@@ -83,11 +106,65 @@ fn sweep_file_server() {
         .status();
 }
 
-fn scan_registry() -> Vec<RegistryEntry> {
-    let dir = vm_registry::directory();
+#[derive(Debug)]
+enum ScanWarning {
+    RemoveRegistry {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    RetainLogs {
+        vm_id: String,
+        source: RetentionError,
+    },
+    PruneLogs {
+        source: RetentionError,
+    },
+}
+
+impl fmt::Display for ScanWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScanWarning::RemoveRegistry { path, source } => {
+                write!(f, "could not remove {}: {source}", path.display())
+            }
+            ScanWarning::RetainLogs { vm_id, source } => {
+                write!(f, "could not retain logs for {vm_id}: {source}")
+            }
+            ScanWarning::PruneLogs { source } => {
+                write!(f, "could not prune retained VM logs: {source}")
+            }
+        }
+    }
+}
+
+impl Error for ScanWarning {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            ScanWarning::RemoveRegistry { source, .. } => Some(source),
+            ScanWarning::RetainLogs { source, .. } | ScanWarning::PruneLogs { source } => {
+                Some(source)
+            }
+        }
+    }
+}
+
+struct ScanReport {
+    vms: Vec<RegistryEntry>,
+    warnings: Vec<ScanWarning>,
+}
+
+fn gc_root_is_absent(vm_dir: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(vm_dir.join(GC_ROOT_FILE)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn scan_registry_in(dir: &Path, sweep_files: impl FnOnce()) -> ScanReport {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return out;
+    let mut warnings = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return ScanReport { vms: out, warnings };
     };
     let mut swept_any = false;
     for entry in entries.flatten() {
@@ -105,18 +182,44 @@ fn scan_registry() -> Vec<RegistryEntry> {
             reg.file = path;
             out.push(reg);
         } else {
-            let _ = std::fs::remove_file(&path);
-            if let Some(vm_dir) = reg.owned_vm_dir(&dir) {
-                let _ = std::fs::remove_dir_all(vm_dir);
+            let mut may_remove_registry = true;
+            if let Some(vm_dir) = reg.owned_vm_dir(dir) {
+                if let Err(source) =
+                    vm_registry::retention::retain_vm_logs(vm_dir, &reg.exit_info(ExitReason::Swept))
+                {
+                    warnings.push(ScanWarning::RetainLogs {
+                        vm_id: reg.id.clone(),
+                        source,
+                    });
+                    may_remove_registry = gc_root_is_absent(vm_dir);
+                }
+            }
+            if may_remove_registry {
+                if let Err(source) = std::fs::remove_file(&path) {
+                    if source.kind() != std::io::ErrorKind::NotFound {
+                        warnings.push(ScanWarning::RemoveRegistry { path, source });
+                    }
+                }
             }
             swept_any = true;
         }
     }
+    if let Err(source) = vm_registry::retention::prune_retained_vms(dir, DEFAULT_RETENTION) {
+        warnings.push(ScanWarning::PruneLogs { source });
+    }
     if swept_any {
-        sweep_file_server();
+        sweep_files();
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
+    ScanReport { vms: out, warnings }
+}
+
+fn scan_registry() -> Vec<RegistryEntry> {
+    let report = scan_registry_in(&vm_registry::directory(), sweep_file_server);
+    for warning in &report.warnings {
+        eprintln!("isolated-vm-manager: {warning}");
+    }
+    report.vms
 }
 
 const GRANT_SLOTS: usize = 4;
@@ -299,6 +402,7 @@ struct App {
     vms: Vec<RegistryEntry>,
     vm_state: ListState,
     status: String,
+    last_warning: Option<String>,
 }
 
 impl App {
@@ -307,11 +411,24 @@ impl App {
             vms: Vec::new(),
             vm_state: ListState::default(),
             status: "j/k select · s stop VM · q quit — attach with: isolated-vm-attach <id>".into(),
+            last_warning: None,
         }
     }
 
     fn refresh(&mut self) {
-        self.vms = scan_registry();
+        self.refresh_in(&vm_registry::directory(), sweep_file_server);
+    }
+
+    fn refresh_in(&mut self, dir: &Path, sweep_files: impl FnOnce()) {
+        let report = scan_registry_in(dir, sweep_files);
+        self.vms = report.vms;
+        let warning = report.warnings.first().map(ToString::to_string);
+        if warning != self.last_warning {
+            if let Some(ref text) = warning {
+                self.status = text.clone();
+            }
+            self.last_warning = warning;
+        }
         if self.vm_state.selected().is_none() && !self.vms.is_empty() {
             self.vm_state.select(Some(0));
         }
@@ -387,7 +504,15 @@ fn run_tui() -> std::io::Result<()> {
                         if let Some(i) = app.vm_state.selected() {
                             if let Some(reg) = app.vms.get(i) {
                                 app.status = match stop_vm(reg) {
-                                    Ok(outcome) => describe_stop(&reg.id, &outcome),
+                                    Ok(report) => {
+                                        let summary = describe_stop(&reg.id, &report.outcome);
+                                        match report.prune_warning {
+                                            Some(warning) => {
+                                                format!("{summary}; prune warning: {warning}")
+                                            }
+                                            None => summary,
+                                        }
+                                    }
                                     Err(e) => format!("stop failed: {e}"),
                                 };
                             }
@@ -528,7 +653,12 @@ fn main() {
             };
             let reg = resolve_vm(vm_spec);
             match stop_vm(&reg) {
-                Ok(outcome) => println!("{}", describe_stop(&reg.id, &outcome)),
+                Ok(report) => {
+                    println!("{}", describe_stop(&reg.id, &report.outcome));
+                    if let Some(warning) = report.prune_warning {
+                        eprintln!("isolated-vm-manager: could not prune retained VM logs: {warning}");
+                    }
+                }
                 Err(e) => {
                     eprintln!("{e}");
                     std::process::exit(1);
@@ -749,5 +879,150 @@ mod tests {
         let entry: RegistryEntry = serde_json::from_str(raw).expect("parse entry without project");
         assert_eq!(entry.project, "");
         assert_eq!(entry.label(), "uvr-vm");
+    }
+
+    #[test]
+    fn scan_registry_retains_dead_vm_logs_removes_empty_dead_vms_and_prunes_expired() {
+        let root = std::env::temp_dir().join(format!("ivm-mgr-scan-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        let vms = root.join("vms");
+        std::fs::create_dir_all(&vms).unwrap();
+
+        let logged_dir = vms.join("deadlog");
+        std::fs::create_dir_all(logged_dir.join("data")).unwrap();
+        std::fs::write(logged_dir.join("serial.log"), "oom\n").unwrap();
+        std::fs::write(logged_dir.join("qemu-args"), "-m\n1024M\n").unwrap();
+        std::fs::write(logged_dir.join("store-rw.img"), "disk").unwrap();
+        std::fs::write(
+            vms.join("deadlog.json"),
+            serde_json::json!({
+                "id": "deadlog",
+                "launcher": "isolated-vm",
+                "project": "/tmp/app",
+                "name": "",
+                "pid": 0,
+                "vmDir": logged_dir,
+                "control": logged_dir.join("control.socket"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let empty_dir = vms.join("deadempty");
+        std::fs::create_dir_all(empty_dir.join("data")).unwrap();
+        std::fs::write(empty_dir.join("serial.log"), "").unwrap();
+        std::fs::write(
+            vms.join("deadempty.json"),
+            serde_json::json!({
+                "id": "deadempty",
+                "launcher": "isolated-vm",
+                "project": "/tmp/empty",
+                "name": "",
+                "pid": 0,
+                "vmDir": empty_dir,
+                "control": empty_dir.join("control.socket"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let live_dir = vms.join("livevm");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::write(
+            vms.join("livevm.json"),
+            serde_json::json!({
+                "id": "livevm",
+                "launcher": "isolated-vm",
+                "project": "/tmp/live",
+                "name": "",
+                "pid": std::process::id(),
+                "vmDir": live_dir,
+                "control": live_dir.join("control.socket"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let expired_dir = vms.join("expired");
+        std::fs::create_dir_all(&expired_dir).unwrap();
+        std::fs::write(expired_dir.join("serial.log"), "ancient\n").unwrap();
+        std::fs::write(
+            expired_dir.join(vm_registry::retention::EXIT_RECORD_FILE),
+            "{\"exited_at_epoch\": 1}\n",
+        )
+        .unwrap();
+
+        let mut swept = false;
+        let report = scan_registry_in(&vms, || swept = true);
+        assert!(swept);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.vms.len(), 1);
+        assert_eq!(report.vms[0].id, "livevm");
+
+        assert!(!vms.join("deadlog.json").exists());
+        assert!(logged_dir.join("serial.log").exists());
+        assert!(logged_dir.join("qemu-args").exists());
+        assert!(!logged_dir.join("data").exists());
+        assert!(!logged_dir.join("store-rw.img").exists());
+        let record: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(logged_dir.join(vm_registry::retention::EXIT_RECORD_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["vm_id"], "deadlog");
+        assert_eq!(record["project"], "/tmp/app");
+        assert_eq!(record["role"], "project");
+        assert_eq!(record["reason"], "swept");
+
+        assert!(!vms.join("deadempty.json").exists());
+        assert!(!empty_dir.exists());
+        assert!(!expired_dir.exists());
+        assert!(live_dir.exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn app_refresh_does_not_overwrite_status_with_repeated_identical_warning() {
+        let root = std::env::temp_dir().join(format!("ivm-mgr-tui-warn-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let vms = root.join("vms");
+        std::fs::create_dir_all(&vms).unwrap();
+
+        let bad_dir = vms.join("not-regular");
+        std::fs::write(&bad_dir, "file").unwrap();
+        let bad_reg = vms.join("not-regular.json");
+        std::fs::write(
+            &bad_reg,
+            serde_json::json!({
+                "id": "not-regular",
+                "launcher": "isolated-vm",
+                "project": "/tmp/bad",
+                "name": "",
+                "pid": 0,
+                "vmDir": bad_dir,
+                "control": bad_dir.join("control.socket"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut app = App::new();
+        let mut sweeps = 0usize;
+        app.refresh_in(&vms, || sweeps += 1);
+        assert!(app.status.contains("could not retain logs for not-regular"));
+        assert_eq!(sweeps, 1);
+
+        app.status = "shutdown requested for abc".into();
+        app.refresh_in(&vms, || sweeps += 1);
+        assert_eq!(app.status, "shutdown requested for abc");
+        assert_eq!(sweeps, 2);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -29,6 +29,9 @@ VOIDPORT_KEEPER_PID=""
 GPU_RELAY_PID=""
 DISPLAY_BROKER_PID=""
 NAMESPACE_JOINED=""
+EXIT_STATUS=""
+EXIT_REASON="exited"
+REAPING=0
 
 QEMU_OOM_SCORE_ADJ=500
 
@@ -37,6 +40,9 @@ handed_off() {
 }
 
 reap() {
+  local rc=$?
+  REAPING=1
+  trap '' INT TERM
   [ -n "$SERVICE_PID" ] && kill "$SERVICE_PID" 2>/dev/null || true
   [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
   [ -n "$QEMU_REAL_PID" ] && is_qemu "$QEMU_REAL_PID" && kill "$QEMU_REAL_PID" 2>/dev/null || true
@@ -46,6 +52,12 @@ reap() {
   [ -n "$KEEPER_PID" ] && kill "$KEEPER_PID" 2>/dev/null || true
   [ -n "$GPU_RELAY_PID" ] && kill "$GPU_RELAY_PID" 2>/dev/null || true
   [ -n "$DISPLAY_BROKER_PID" ] && kill "$DISPLAY_BROKER_PID" 2>/dev/null || true
+
+  local pid
+  for pid in "$SERVICE_PID" "$QEMU_PID" "$VOIDPORT_KEEPER_PID" "$HOSTDO_PID" \
+             "$SHARE_PID" "$KEEPER_PID" "$GPU_RELAY_PID" "$DISPLAY_BROKER_PID"; do
+    [ -n "$pid" ] && wait "$pid" 2>/dev/null || true
+  done
 
   if handed_off; then
     [ -n "$REGISTRY_FILE" ] && rm -f "$REGISTRY_FILE" 2>/dev/null || true
@@ -60,7 +72,11 @@ reap() {
     case "$VM_DIR" in
       */vms/*)
         cd /
-        rm -rf "$VM_DIR" 2>/dev/null || true
+        local status="${EXIT_STATUS:-$rc}"
+        @vmLogs@ retain "$VM_DIR" --vm-id "$VM_ID" --project "$PROJECT" --role "$ROLE" \
+          --status "$status" --reason "$EXIT_REASON" \
+          || rm -f "$VM_DIR/gc-root" || true
+        @vmLogs@ prune "$(dirname "$VM_DIR")" || true
         ;;
       *)
         echo "supervise: refusing to remove '$VM_DIR' — not a VM directory" >&2
@@ -68,7 +84,26 @@ reap() {
     esac
   fi
 }
-trap reap EXIT INT TERM
+
+finish_exit() {
+  local reason=$1 status=$2
+  trap '' INT TERM
+  EXIT_REASON="$reason"
+  EXIT_STATUS="$status"
+  exit "$status"
+}
+
+on_signal() {
+  local sig=$1
+  if [ "$REAPING" -eq 1 ]; then return 0; fi
+  trap '' INT TERM
+  EXIT_REASON="terminated"
+  EXIT_STATUS=$((128 + sig))
+  exit "$EXIT_STATUS"
+}
+trap reap EXIT
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
 
 echo "$$" > "$VM_DIR/supervisor.pid"
 
@@ -237,8 +272,12 @@ while :; do
     ${VOIDPORT_KEEPER_PID:+"$VOIDPORT_KEEPER_PID"} ${GPU_RELAY_PID:+"$GPU_RELAY_PID"} \
     ${DISPLAY_BROKER_PID:+"$DISPLAY_BROKER_PID"} || STATUS=$?
   case "${ENDED:-}" in
-    "") exit "$STATUS" ;;
-    "$QEMU_PID") exit "$STATUS" ;;
+    "")
+      finish_exit "$EXIT_REASON" "$STATUS"
+      ;;
+    "$QEMU_PID")
+      finish_exit "qemu-exit" "$STATUS"
+      ;;
     "$HOSTDO_PID")
       HOSTDO_PID=""
       start_again_unless_refused "host command broker" "$STATUS" start_hostdo_broker
@@ -261,7 +300,7 @@ while :; do
       if [ "$STATUS" -ne 0 ]; then
         echo "supervise: the voidport keeper exited with status $STATUS; stopping the VM, whose shares are gone" >&2
         tail -10 "$VM_DIR/voidport-keeper.log" >&2 2>/dev/null || true
-        exit "$STATUS"
+        finish_exit "voidport-keeper-exit" "$STATUS"
       fi
       ;;
     "$GPU_RELAY_PID")

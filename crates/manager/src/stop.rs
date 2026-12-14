@@ -2,6 +2,7 @@ use crate::{sweep_file_server, RegistryEntry};
 use isolated_vm_service::link::{Dial, Link, Vsock, GUEST_ANSWERS_WITHIN};
 use isolated_vm_service::proto::{Command, Reply};
 use isolated_vm_service::qmp::Qmp;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fd::OwnedFd;
 use rustix::io::Errno;
 use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
@@ -11,11 +12,47 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use vm_registry::retention::{ExitReason, RetentionError, DEFAULT_RETENTION};
+
+const SUPERVISOR_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StopOutcome {
     ShutdownRequested,
     ForceKilled(String),
+}
+
+#[derive(Debug)]
+pub struct StopReport {
+    pub outcome: StopOutcome,
+    pub prune_warning: Option<RetentionError>,
+}
+
+#[derive(Debug)]
+pub enum ForgetError {
+    RetainLogs(RetentionError),
+    RemoveRegistry(io::Error),
+}
+
+impl fmt::Display for ForgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ForgetError::RetainLogs(source) => write!(f, "failed to retain VM logs: {source}"),
+            ForgetError::RemoveRegistry(source) => {
+                write!(f, "failed to remove registry entry: {source}")
+            }
+        }
+    }
+}
+
+impl Error for ForgetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            ForgetError::RetainLogs(source) => Some(source),
+            ForgetError::RemoveRegistry(source) => Some(source),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +83,7 @@ pub enum StopFailure {
     },
     Forget {
         reason: String,
-        source: io::Error,
+        source: ForgetError,
     },
 }
 
@@ -84,10 +121,11 @@ impl Error for StopFailure {
     }
 }
 
-pub fn stop_vm(vm: &RegistryEntry) -> Result<StopOutcome, StopFailure> {
+pub fn stop_vm(vm: &RegistryEntry) -> Result<StopReport, StopFailure> {
     let processes = VmProcesses {
         vm,
         registry_dir: vm_registry::directory(),
+        sweep_files: sweep_file_server,
     };
     let guest = (vm.vsock_cid != 0).then(|| {
         Link::new(Vsock {
@@ -115,7 +153,8 @@ trait Processes {
     fn qemu(&self) -> Qemu<Self::Handle>;
     fn supervisor(&self) -> Option<Verified<Self::Handle>>;
     fn kill(&self, process: &Verified<Self::Handle>) -> rustix::io::Result<()>;
-    fn forget(&self) -> io::Result<()>;
+    fn wait_exited(&self, process: &Verified<Self::Handle>);
+    fn forget(&self) -> Result<Option<RetentionError>, ForgetError>;
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,12 +177,15 @@ fn stop<M: Machine>(
     processes: &impl Processes,
     connect: impl FnOnce() -> io::Result<M>,
     guest: Option<impl Guest>,
-) -> Result<StopOutcome, StopFailure> {
+) -> Result<StopReport, StopFailure> {
     if matches!(processes.qemu(), Qemu::Exited) {
-        kill_supervisor(processes, "QEMU had already exited")?;
-        return Ok(StopOutcome::ForceKilled(
-            "QEMU had already exited; cleaned up remaining supervisor".into(),
-        ));
+        let prune_warning = kill_supervisor(processes, "QEMU had already exited")?;
+        return Ok(StopReport {
+            outcome: StopOutcome::ForceKilled(
+                "QEMU had already exited; cleaned up remaining supervisor".into(),
+            ),
+            prune_warning,
+        });
     }
     let mut machine = match connect() {
         Ok(machine) => machine,
@@ -163,13 +205,18 @@ fn request_shutdown(
     processes: &impl Processes,
     machine: &mut impl Machine,
     guest: Option<impl Guest>,
-) -> Result<StopOutcome, StopFailure> {
+) -> Result<StopReport, StopFailure> {
     let Some(mut guest) = guest else {
         return power_down(processes, machine);
     };
     let reason =
         match guest.ask(&Command::Shutdown) {
-            Ok(Reply::Done) => return Ok(StopOutcome::ShutdownRequested),
+            Ok(Reply::Done) => {
+                return Ok(StopReport {
+                    outcome: StopOutcome::ShutdownRequested,
+                    prune_warning: None,
+                })
+            }
             Ok(Reply::Failed(refusal)) => format!("the guest refused to shut down: {refusal}"),
             Ok(other) => format!("the guest answered the shutdown request with {other:?}"),
             Err(error) if closed_on_an_unknown_command(&error) => {
@@ -198,9 +245,12 @@ fn closed_on_an_unknown_command(error: &io::Error) -> bool {
 fn power_down(
     processes: &impl Processes,
     machine: &mut impl Machine,
-) -> Result<StopOutcome, StopFailure> {
+) -> Result<StopReport, StopFailure> {
     match machine.power_down() {
-        Ok(()) => Ok(StopOutcome::ShutdownRequested),
+        Ok(()) => Ok(StopReport {
+            outcome: StopOutcome::ShutdownRequested,
+            prune_warning: None,
+        }),
         Err(error) => force_kill(
             processes,
             machine,
@@ -213,9 +263,12 @@ fn force_kill(
     processes: &impl Processes,
     machine: &mut impl Machine,
     reason: String,
-) -> Result<StopOutcome, StopFailure> {
+) -> Result<StopReport, StopFailure> {
     match machine.quit() {
-        Ok(()) => Ok(StopOutcome::ForceKilled(reason)),
+        Ok(()) => Ok(StopReport {
+            outcome: StopOutcome::ForceKilled(reason),
+            prune_warning: None,
+        }),
         Err(error) => {
             kill_qemu_or_supervisor(processes, format!("{reason}; QMP quit failed: {error}"))
         }
@@ -225,10 +278,13 @@ fn force_kill(
 fn kill_qemu_or_supervisor(
     processes: &impl Processes,
     reason: String,
-) -> Result<StopOutcome, StopFailure> {
+) -> Result<StopReport, StopFailure> {
     match processes.qemu() {
         Qemu::Running(qemu) => match kill_unless_gone(processes, &qemu) {
-            Ok(()) => Ok(StopOutcome::ForceKilled(reason)),
+            Ok(()) => Ok(StopReport {
+                outcome: StopOutcome::ForceKilled(reason),
+                prune_warning: None,
+            }),
             Err(source) => Err(StopFailure::Kill {
                 reason,
                 process: VmProcess::Qemu,
@@ -237,13 +293,19 @@ fn kill_qemu_or_supervisor(
             }),
         },
         Qemu::Unknown | Qemu::Exited => {
-            kill_supervisor(processes, &reason)?;
-            Ok(StopOutcome::ForceKilled(reason))
+            let prune_warning = kill_supervisor(processes, &reason)?;
+            Ok(StopReport {
+                outcome: StopOutcome::ForceKilled(reason),
+                prune_warning,
+            })
         }
     }
 }
 
-fn kill_supervisor(processes: &impl Processes, reason: &str) -> Result<(), StopFailure> {
+fn kill_supervisor(
+    processes: &impl Processes,
+    reason: &str,
+) -> Result<Option<RetentionError>, StopFailure> {
     let Some(supervisor) = processes.supervisor() else {
         return Err(StopFailure::NothingToKill {
             reason: reason.to_owned(),
@@ -255,6 +317,7 @@ fn kill_supervisor(processes: &impl Processes, reason: &str) -> Result<(), StopF
         pid: supervisor.pid,
         source,
     })?;
+    processes.wait_exited(&supervisor);
     processes.forget().map_err(|source| StopFailure::Forget {
         reason: reason.to_owned(),
         source,
@@ -271,12 +334,13 @@ fn kill_unless_gone<P: Processes>(
     }
 }
 
-struct VmProcesses<'a> {
+struct VmProcesses<'a, S = fn()> {
     vm: &'a RegistryEntry,
     registry_dir: PathBuf,
+    sweep_files: S,
 }
 
-impl VmProcesses<'_> {
+impl<S> VmProcesses<'_, S> {
     fn recorded_pid(&self, file: &str) -> Option<Pid> {
         fs::read_to_string(Path::new(&self.vm.vm_dir).join(file))
             .ok()
@@ -303,7 +367,7 @@ impl VmProcesses<'_> {
     }
 }
 
-impl Processes for VmProcesses<'_> {
+impl<S: Fn()> Processes for VmProcesses<'_, S> {
     type Handle = OwnedFd;
 
     fn qemu(&self) -> Qemu<OwnedFd> {
@@ -330,13 +394,30 @@ impl Processes for VmProcesses<'_> {
         pidfd_send_signal(&process.handle, Signal::KILL)
     }
 
-    fn forget(&self) -> io::Result<()> {
-        unless_missing(fs::remove_file(&self.vm.file))?;
-        if let Some(vm_dir) = self.vm.owned_vm_dir(&self.registry_dir) {
-            unless_missing(fs::remove_dir_all(vm_dir))?;
+    fn wait_exited(&self, process: &Verified<OwnedFd>) {
+        let deadline = Instant::now() + SUPERVISOR_EXIT_WAIT;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(timeout) = Timespec::try_from(remaining) else {
+                break;
+            };
+            let mut fds = [PollFd::new(&process.handle, PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Err(Errno::INTR) => continue,
+                Ok(_) | Err(_) => break,
+            }
         }
-        sweep_file_server();
-        Ok(())
+    }
+
+    fn forget(&self) -> Result<Option<RetentionError>, ForgetError> {
+        if let Some(vm_dir) = self.vm.owned_vm_dir(&self.registry_dir) {
+            vm_registry::retention::retain_vm_logs(vm_dir, &self.vm.exit_info(ExitReason::Stopped))
+                .map_err(ForgetError::RetainLogs)?;
+        }
+        unless_missing(fs::remove_file(&self.vm.file)).map_err(ForgetError::RemoveRegistry)?;
+        let prune_warning =
+            vm_registry::retention::prune_retained_vms(&self.registry_dir, DEFAULT_RETENTION).err();
+        (self.sweep_files)();
+        Ok(prune_warning)
     }
 }
 
@@ -421,7 +502,8 @@ impl<D: Dial> Guest for Link<D> {
 mod tests {
     use super::*;
     use isolated_vm_service::proto::GuestUse;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::process::{Command as ProcessCommand, Stdio};
 
     fn pid(raw: i32) -> Pid {
         Pid::from_raw(raw).unwrap()
@@ -451,6 +533,7 @@ mod tests {
         AskedToShutDown,
         AskedToMeasure,
         Killed(Pid),
+        WaitedForExit(Pid),
         Forgot,
     }
 
@@ -508,12 +591,18 @@ mod tests {
             self.kill_fails_with.map_or(Ok(()), Err)
         }
 
-        fn forget(&self) -> io::Result<()> {
+        fn wait_exited(&self, process: &Verified<()>) {
+            self.record(Event::WaitedForExit(process.pid));
+        }
+
+        fn forget(&self) -> Result<Option<RetentionError>, ForgetError> {
             self.record(Event::Forgot);
             if self.forget_fails {
-                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                return Err(ForgetError::RemoveRegistry(io::Error::from(
+                    io::ErrorKind::PermissionDenied,
+                )));
             }
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -617,6 +706,7 @@ mod tests {
             },
             guest,
         )
+        .map(|report| report.outcome)
     }
 
     fn force_killed(outcome: Result<StopOutcome, StopFailure>) -> String {
@@ -636,7 +726,11 @@ mod tests {
         );
         assert_eq!(
             vm.events(),
-            [Event::Killed(supervisor_pid()), Event::Forgot]
+            [
+                Event::Killed(supervisor_pid()),
+                Event::WaitedForExit(supervisor_pid()),
+                Event::Forgot,
+            ]
         );
     }
 
@@ -674,7 +768,8 @@ mod tests {
             [
                 Event::Connected,
                 Event::Killed(supervisor_pid()),
-                Event::Forgot
+                Event::WaitedForExit(supervisor_pid()),
+                Event::Forgot,
             ]
         );
     }
@@ -723,7 +818,11 @@ mod tests {
         assert!(matches!(failure, StopFailure::Forget { .. }));
         assert_eq!(
             vm.events(),
-            [Event::Killed(supervisor_pid()), Event::Forgot]
+            [
+                Event::Killed(supervisor_pid()),
+                Event::WaitedForExit(supervisor_pid()),
+                Event::Forgot,
+            ]
         );
     }
 
@@ -1004,5 +1103,191 @@ mod tests {
         assert!(mentions_vm(by_file, vm_dir, control));
         assert!(!mentions_vm(other_vm, vm_dir, control));
         assert!(!mentions_vm(by_socket, "", ""));
+    }
+
+    #[test]
+    fn forgetting_a_vm_retains_non_empty_logs_and_prunes_expired_entries() {
+        let root = std::env::temp_dir().join(format!("ivm-stop-forget-{}", std::process::id()));
+        unless_missing(fs::remove_dir_all(&root)).unwrap();
+        let vms = root.join("vms");
+        let vm_dir = vms.join("dead0001");
+        fs::create_dir_all(vm_dir.join("data")).unwrap();
+        fs::write(vm_dir.join("serial.log"), "crash log\n").unwrap();
+        fs::write(vm_dir.join("qemu-args"), "-m\n512M\n").unwrap();
+        fs::write(vm_dir.join("store-rw.img"), "disk").unwrap();
+        let reg_file = vms.join("dead0001.json");
+        fs::write(&reg_file, "{}").unwrap();
+
+        let expired = vms.join("old0001");
+        fs::create_dir_all(&expired).unwrap();
+        fs::write(expired.join("serial.log"), "old\n").unwrap();
+        fs::write(
+            expired.join(vm_registry::retention::EXIT_RECORD_FILE),
+            "{\"exited_at_epoch\": 1}\n",
+        )
+        .unwrap();
+
+        let entry = RegistryEntry {
+            id: "dead0001".into(),
+            launcher: "isolated-vm".into(),
+            project: "/tmp/proj".into(),
+            name: String::new(),
+            pid: 999_999,
+            vm_dir: vm_dir.to_string_lossy().into_owned(),
+            control: vm_dir.join("control.socket").to_string_lossy().into_owned(),
+            voidport_control: String::new(),
+            file_server: String::new(),
+            voidport_namespace: String::new(),
+            ssh_host: String::new(),
+            vsock_cid: 0,
+            file: reg_file.clone(),
+        };
+        let swept = Cell::new(false);
+        let processes = VmProcesses {
+            vm: &entry,
+            registry_dir: vms,
+            sweep_files: || swept.set(true),
+        };
+
+        let prune_warning = processes.forget().unwrap();
+        assert!(prune_warning.is_none());
+        assert!(swept.get());
+
+        assert!(!reg_file.exists());
+        assert!(vm_dir.join("serial.log").exists());
+        assert!(vm_dir.join("qemu-args").exists());
+        assert!(!vm_dir.join("data").exists());
+        assert!(!vm_dir.join("store-rw.img").exists());
+        let record: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(vm_dir.join(vm_registry::retention::EXIT_RECORD_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["vm_id"], "dead0001");
+        assert_eq!(record["project"], "/tmp/proj");
+        assert_eq!(record["role"], "project");
+        assert_eq!(record["reason"], "stopped");
+        assert!(!expired.exists());
+
+        unless_missing(fs::remove_dir_all(&root)).unwrap();
+    }
+
+    #[test]
+    fn forgetting_a_vm_succeeds_with_warning_when_unrelated_prune_fails() {
+        let root = std::env::temp_dir().join(format!("ivm-stop-prune-warn-{}", std::process::id()));
+        unless_missing(fs::remove_dir_all(&root)).unwrap();
+        let mut parent = root.clone();
+        while parent.as_os_str().len() + 205 < 4010 {
+            parent = parent.join("d".repeat(200));
+        }
+        let vms = parent.join("vms");
+        let vm_dir = vms.join("dead0002");
+        fs::create_dir_all(vm_dir.join("data")).unwrap();
+        fs::write(vm_dir.join("serial.log"), "crash\n").unwrap();
+        fs::write(vm_dir.join("qemu-args"), "-m\n512M\n").unwrap();
+        fs::write(vm_dir.join("store-rw.img"), "disk").unwrap();
+        let reg_file = vms.join("dead0002.json");
+        fs::write(&reg_file, "{}").unwrap();
+
+        let expired = vms.join("expired01");
+        fs::create_dir_all(&expired).unwrap();
+        fs::write(expired.join("serial.log"), "old\n").unwrap();
+        fs::write(
+            expired.join(vm_registry::retention::EXIT_RECORD_FILE),
+            "{\"exited_at_epoch\": 1}\n",
+        )
+        .unwrap();
+
+        let remaining = 4088usize.saturating_sub(vms.as_os_str().len() + 1);
+        assert!(remaining <= 255, "unexpected vms path length: {}", vms.as_os_str().len());
+        let stuck = vms.join("s".repeat(remaining));
+        fs::create_dir(&stuck).unwrap();
+
+        let entry = RegistryEntry {
+            id: "dead0002".into(),
+            launcher: "isolated-vm".into(),
+            project: "/tmp/proj".into(),
+            name: String::new(),
+            pid: 999_999,
+            vm_dir: vm_dir.to_string_lossy().into_owned(),
+            control: vm_dir.join("control.socket").to_string_lossy().into_owned(),
+            voidport_control: String::new(),
+            file_server: String::new(),
+            voidport_namespace: String::new(),
+            ssh_host: String::new(),
+            vsock_cid: 0,
+            file: reg_file.clone(),
+        };
+        let swept = Cell::new(false);
+        let processes = VmProcesses {
+            vm: &entry,
+            registry_dir: vms,
+            sweep_files: || swept.set(true),
+        };
+
+        let prune_warning = processes.forget().unwrap();
+        assert!(matches!(
+            prune_warning,
+            Some(RetentionError::PartialFailure { .. })
+        ));
+        assert!(swept.get());
+        assert!(!reg_file.exists());
+        assert!(vm_dir.join("serial.log").exists());
+        assert!(vm_dir.join("qemu-args").exists());
+        assert!(!vm_dir.join("data").exists());
+        assert!(!vm_dir.join("store-rw.img").exists());
+        let record: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(vm_dir.join(vm_registry::retention::EXIT_RECORD_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["vm_id"], "dead0002");
+        assert_eq!(record["reason"], "stopped");
+        assert!(!expired.exists());
+        assert!(stuck.exists());
+
+        unless_missing(fs::remove_dir_all(&root)).unwrap();
+    }
+
+    #[test]
+    fn real_pidfd_wait_exited_observes_subprocess_termination() {
+        let mut child = ProcessCommand::new("sh")
+            .args(["-c", "read _"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = positive_pid(i32::try_from(child.id()).unwrap()).unwrap();
+        let handle = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+        let verified = Verified { pid, handle };
+
+        let entry = RegistryEntry {
+            id: "pidfd-test".into(),
+            launcher: "isolated-vm".into(),
+            project: String::new(),
+            name: String::new(),
+            pid: pid.as_raw_nonzero().get(),
+            vm_dir: String::new(),
+            control: String::new(),
+            voidport_control: String::new(),
+            file_server: String::new(),
+            voidport_namespace: String::new(),
+            ssh_host: String::new(),
+            vsock_cid: 0,
+            file: PathBuf::new(),
+        };
+        let processes = VmProcesses {
+            vm: &entry,
+            registry_dir: PathBuf::new(),
+            sweep_files: || {},
+        };
+
+        processes.kill(&verified).unwrap();
+        processes.wait_exited(&verified);
+
+        let status = child
+            .try_wait()
+            .unwrap()
+            .expect("child should already be reaped/exited after wait_exited returns");
+        assert!(!status.success());
     }
 }

@@ -171,6 +171,7 @@
               "@displayHost@" = lib.getExe' crates.display-host "isolated-vm-display-host";
               "@bwrap@" = lib.getExe pkgs.bubblewrap;
               "@displayRedeemSocket@" = displayRedeemSocket;
+              "@vmLogs@" = lib.getExe crates.vm-logs;
             };
           };
 
@@ -324,6 +325,7 @@
                     "@voidportTag@" = voidportVirtio.tag;
                     "@voidportQueues@" = toString voidportVirtio.queues;
                     "@voidportVqSize@" = toString voidportVirtio.vqSize;
+                    "@vmLogs@" = lib.getExe crates.vm-logs;
                   };
                 };
 

@@ -1607,6 +1607,11 @@ version = "0.1.0"
 [[package]]
 name = "vm-registry"
 version = "0.1.0"
+dependencies = [
+ "humantime",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "vte"
