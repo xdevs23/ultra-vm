@@ -4,6 +4,7 @@ import json
 import os
 import pty
 import re
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -500,6 +501,7 @@ let
   }};
   ro = (evalGuest [ {{ isolatedVm = {{ writableStore = false; project.mount = false; }}; }} ]).config;
   rw = (evalGuest [ ]).config;
+  noDisplay = (evalGuest [ {{ isolatedVm.display.enable = false; }} ]).config;
   badStoreOnDisk = (evalGuest [ {{ microvm.storeOnDisk = lib.mkForce true; }} ]).config;
   badOverlayMismatch = (evalGuest [
     {{
@@ -509,6 +511,9 @@ let
   ]).config;
   sessionDrvs = builtins.filter (lib.hasSuffix "-isolated-vm-session.drv") (
     builtins.attrNames (builtins.getContext ro.systemd.services.isolated-vm-session.serviceConfig.ExecStart)
+  );
+  setupDrvs = builtins.filter (lib.hasSuffix "-isolated-vm-setup.drv") (
+    builtins.attrNames (builtins.getContext rw.systemd.services.isolated-vm-setup.serviceConfig.ExecStart)
   );
 in {{
   ro = {{
@@ -520,7 +525,7 @@ in {{
     writableStore = ro.isolatedVm.writableStore;
     nixEnable = ro.nix.enable;
     toplevelDrv = builtins.unsafeDiscardStringContext ro.system.build.toplevel.drvPath;
-    sessionDrv = builtins.head sessionDrvs;
+    sessionDrv = if sessionDrvs == [] then "" else builtins.head sessionDrvs;
     storeFs = {{
       inherit (ro.fileSystems."/nix/store") device fsType options neededForBoot;
       overlayLowerdir = ro.fileSystems."/nix/store".overlay.lowerdir;
@@ -563,10 +568,20 @@ in {{
     hasTrimService = rw.systemd.services ? isolated-vm-trim;
     hasNixDb = rw.systemd.services ? isolated-vm-nix-db;
     setupRequires = rw.systemd.services.isolated-vm-setup.unitConfig.RequiresMountsFor;
+    setupBefore = rw.systemd.services.isolated-vm-setup.before;
+    setupDrv = if setupDrvs == [] then "" else builtins.head setupDrvs;
+    displayWants = rw.systemd.services.isolated-vm-display-guest.wants;
+    displayAfter = rw.systemd.services.isolated-vm-display-guest.after;
+    tmpfilesHasRootRuntimeDir = builtins.any (r: lib.hasInfix "/run/user/0" r) rw.systemd.tmpfiles.rules;
     guestServiceHasNix = rw.systemd.services.isolated-vm-guest-service.environment ? ISOLATED_VM_NIX;
     guestServiceStoreVol = rw.systemd.services.isolated-vm-guest-service.environment.ISOLATED_VM_STORE_VOLUME;
     nixBuildDir = rw.nix.settings.build-dir;
     launcherText = rwStack.launcher.text;
+  }};
+  noDisplay = {{
+    hasDisplayService = noDisplay.systemd.services ? isolated-vm-display-guest;
+    tmpfilesHasLinger = builtins.any (r: lib.hasInfix "/var/lib/systemd/linger/root" r) noDisplay.systemd.tmpfiles.rules;
+    tmpfilesHasRootRuntimeDir = builtins.any (r: lib.hasInfix "/run/user/0" r) noDisplay.systemd.tmpfiles.rules;
   }};
   badMountProject = (builtins.tryEval (ts.stack {{ name = "bad"; mountProject = "no"; }}).guestSystem.mountProject).success;
   badWritableStore = (builtins.tryEval (ts.stack {{ name = "bad"; writableStore = 0; }}).guestSystem.writableStore).success;
@@ -593,6 +608,7 @@ in {{
         self.assertFalse(ro["writableStore"])
         self.assertFalse(ro["nixEnable"])
         self.assertTrue(ro["toplevelDrv"].endswith(".drv"))
+        self.assertTrue(ro["sessionDrv"].endswith("-isolated-vm-session.drv"))
         self.assertFalse(ro["stackMountProject"])
         self.assertFalse(ro["stackWritableStore"])
         self.assertEqual(ro["storeFs"]["device"], "/nix/.ro-store")
@@ -639,11 +655,23 @@ in {{
         self.assertTrue(rw["hasTrimService"])
         self.assertTrue(rw["hasNixDb"])
         self.assertEqual(rw["setupRequires"], ["/run/isolated-vm-host", "/nix/.rw-store"])
+        self.assertTrue(rw["setupDrv"].endswith("-isolated-vm-setup.drv"))
+        self.assertIn("user-runtime-dir@0.service", rw["setupBefore"])
+        self.assertNotIn("sshd-vsock.socket", rw["setupBefore"])
+        self.assertIn("user-runtime-dir@0.service", rw["displayWants"])
+        self.assertIn("isolated-vm-setup.service", rw["displayAfter"])
+        self.assertIn("user-runtime-dir@0.service", rw["displayAfter"])
+        self.assertFalse(rw["tmpfilesHasRootRuntimeDir"])
         self.assertTrue(rw["guestServiceHasNix"])
         self.assertEqual(rw["guestServiceStoreVol"], "/nix/.rw-store")
         self.assertEqual(rw["nixBuildDir"], "/nix/.rw-store/build")
         self.assertIn('MOUNT_PROJECT="1"', rw["launcherText"])
         self.assertIn('WRITABLE_STORE="1"', rw["launcherText"])
+
+        no_display = data["noDisplay"]
+        self.assertFalse(no_display["hasDisplayService"])
+        self.assertFalse(no_display["tmpfilesHasLinger"])
+        self.assertFalse(no_display["tmpfilesHasRootRuntimeDir"])
 
         self.assertFalse(data["badMountProject"])
         self.assertFalse(data["badWritableStore"])
@@ -651,19 +679,141 @@ in {{
         self.assertFalse(data["badOverlayMismatchOk"])
 
         self._verify_evaluated_session_script_detached_crash_behavior(ro["sessionDrv"])
+        self._verify_evaluated_setup_script_gpg_boot_ordering(rw["setupDrv"])
 
-    def _verify_evaluated_session_script_detached_crash_behavior(self, session_drv: str):
+    def _read_drv_script_text(self, drv_path: str) -> str:
         show = subprocess.run(
-            ["nix", "derivation", "show", session_drv],
+            ["nix", "derivation", "show", drv_path],
             capture_output=True,
             text=True,
             timeout=30,
         )
         self.assertEqual(show.returncode, 0, show.stderr)
         drv_json = json.loads(show.stdout)
-        derivations = drv_json["derivations"]
-        drv_entry = next(iter(derivations.values()))
-        script_text: str = drv_entry["structuredAttrs"]["text"]
+        drv_entry = next(iter(drv_json["derivations"].values()))
+        return drv_entry["structuredAttrs"]["text"]
+
+    def _verify_evaluated_setup_script_gpg_boot_ordering(self, setup_drv: str):
+        script_text = self._read_drv_script_text(setup_drv)
+        start_marker = "if [ -s /run/isolated-vm-host/gpg-key.asc ]"
+        end_marker = "\nif [ -r /run/isolated-vm-host/port-maps ]; then"
+        self.assertIn(start_marker, script_text)
+        self.assertIn(end_marker, script_text)
+        gpg_block = start_marker + script_text.split(start_marker, 1)[1].split(end_marker, 1)[0]
+
+        signing_key = "DEADBEEF12345678"
+        for import_succeeds in (True, False):
+            with self.subTest(import_succeeds=import_succeeds):
+                case_dir = self.base / f"gpg-case-{import_succeeds}"
+                case_dir.mkdir()
+                runtime_dir = case_dir / "runtime"
+                runtime_dir.mkdir()
+                (runtime_dir / "gpg-key.asc").write_text("-----BEGIN PGP PRIVATE KEY BLOCK-----\n")
+                gnupg_home = case_dir / "gnupg"
+                call_log = case_dir / "calls.log"
+                call_log.write_text("")
+
+                fake_gpg = case_dir / "fake-gpg"
+                if import_succeeds:
+                    fake_gpg.write_text(
+                        "#!/usr/bin/env bash\n"
+                        f'printf "gpg %s\\n" "$*" >> "{call_log}"\n'
+                        'case "$*" in\n'
+                        "  *--import-ownertrust*)\n"
+                        "    cat >/dev/null\n"
+                        '    printf "gpg: ownertrust notice\\n" >&2\n'
+                        "    ;;\n"
+                        "esac\n"
+                        "exit 0\n"
+                    )
+                else:
+                    fake_gpg.write_text(
+                        "#!/usr/bin/env bash\n"
+                        f'printf "gpg %s\\n" "$*" >> "{call_log}"\n'
+                        'printf "gpg: simulated import failure\\n" >&2\n'
+                        "exit 2\n"
+                    )
+                fake_gpg.chmod(0o755)
+
+                fake_gpgconf = case_dir / "fake-gpgconf"
+                fake_gpgconf.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'if [ -d "${GNUPGHOME:-}" ]; then\n'
+                    '  state="present"\n'
+                    "else\n"
+                    '  state="missing"\n'
+                    "fi\n"
+                    f'printf "gpgconf %s gnupghome=%s\\n" "$*" "$state" >> "{call_log}"\n'
+                )
+                fake_gpgconf.chmod(0o755)
+
+                fake_git = case_dir / "fake-git"
+                fake_git.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'printf "git %s\\n" "$*" >> "{call_log}"\n'
+                )
+                fake_git.chmod(0o755)
+
+                rewritten = "set -eu\n" + gpg_block
+                rewritten = rewritten.replace("/run/isolated-vm-host", str(runtime_dir))
+                rewritten = rewritten.replace("/run/isolated-vm-gnupg", str(gnupg_home))
+                rewritten = re.sub(r"/nix/store/[^\s\"']+/bin/gpgconf(?=\s|$)", str(fake_gpgconf), rewritten)
+                rewritten = re.sub(r"/nix/store/[^\s\"']+/bin/gpg(?=\s|$)", str(fake_gpg), rewritten)
+                rewritten = re.sub(r"/nix/store/[^\s\"']+/bin/git(?=\s|$)", str(fake_git), rewritten)
+                self.assertNotIn("/nix/store/", rewritten)
+
+                run_script = case_dir / "gpg-setup.sh"
+                run_script.write_text(rewritten)
+                run_script.chmod(0o755)
+                res = subprocess.run(
+                    ["bash", str(run_script)],
+                    capture_output=True,
+                    text=True,
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "ISOLATED_VM_GPG_SIGNINGKEY": signing_key,
+                    },
+                    timeout=15,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                calls = call_log.read_text().splitlines()
+
+                if import_succeeds:
+                    self.assertIn("gpg: ownertrust notice", res.stderr)
+                    self.assertTrue(gnupg_home.is_dir())
+                    self.assertEqual(stat.S_IMODE(gnupg_home.stat().st_mode), 0o700)
+
+                    import_idx = calls.index(f"gpg --batch --quiet --import {runtime_dir}/gpg-key.asc")
+                    ownertrust_idx = calls.index("gpg --batch --import-ownertrust")
+                    kill_idx = calls.index("gpgconf --kill all gnupghome=present")
+                    git_indices = [i for i, line in enumerate(calls) if line.startswith("git config ")]
+                    self.assertEqual(len(git_indices), 4, calls)
+                    self.assertLess(import_idx, ownertrust_idx)
+                    self.assertLess(ownertrust_idx, kill_idx)
+                    self.assertLess(kill_idx, git_indices[0])
+                    self.assertEqual(
+                        [calls[i] for i in git_indices],
+                        [
+                            "git config --global commit.gpgsign true",
+                            "git config --global tag.gpgsign true",
+                            f"git config --global user.signingkey {signing_key}",
+                            f"git config --global gpg.program {fake_gpg}",
+                        ],
+                    )
+                else:
+                    self.assertIn("gpg: simulated import failure", res.stderr)
+                    self.assertIn("GPG signing key import failed", res.stderr)
+                    self.assertFalse(gnupg_home.exists())
+                    self.assertEqual(
+                        calls,
+                        [
+                            f"gpg --batch --quiet --import {runtime_dir}/gpg-key.asc",
+                            "gpgconf --kill all gnupghome=present",
+                        ],
+                    )
+
+    def _verify_evaluated_session_script_detached_crash_behavior(self, session_drv: str):
+        script_text = self._read_drv_script_text(session_drv)
 
         systemctl_log = self.base / "systemctl.log"
         bash_log = self.base / "bash.log"

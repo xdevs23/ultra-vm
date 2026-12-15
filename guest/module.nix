@@ -139,15 +139,17 @@ let
         export GNUPGHOME=${signingKeyHome}
         mkdir -p "$GNUPGHOME"
         chmod 700 "$GNUPGHOME"
-        if ${pkgs.gnupg}/bin/gpg --batch --quiet --import ${runtimeDir}/gpg-key.asc 2>/dev/null; then
+        if ${pkgs.gnupg}/bin/gpg --batch --quiet --import ${runtimeDir}/gpg-key.asc; then
           printf '%s:6:\n' "$ISOLATED_VM_GPG_SIGNINGKEY" \
-            | ${pkgs.gnupg}/bin/gpg --batch --import-ownertrust 2>/dev/null || true
+            | ${pkgs.gnupg}/bin/gpg --batch --import-ownertrust || true
+          ${pkgs.gnupg}/bin/gpgconf --kill all || true
           ${pkgs.git}/bin/git config --global commit.gpgsign true
           ${pkgs.git}/bin/git config --global tag.gpgsign true
           ${pkgs.git}/bin/git config --global user.signingkey "$ISOLATED_VM_GPG_SIGNINGKEY"
           ${pkgs.git}/bin/git config --global gpg.program ${pkgs.gnupg}/bin/gpg
         else
           echo "isolated-vm: WARNING: GPG signing key import failed; continuing without signing." >&2
+          ${pkgs.gnupg}/bin/gpgconf --kill all || true
           rm -rf "$GNUPGHOME"
         fi
       fi
@@ -781,7 +783,6 @@ in
 
     systemd.tmpfiles.rules = [
       "d /run/wlproxy 0700 root root -"
-      "d ${rootRuntimeDir} 0700 root root -"
       "d /tmp/.X11-unix 1777 root root -"
     ]
     ++ lib.optional cfg.writableStore "d /nix/.rw-store/build 0755 root root -"
@@ -958,6 +959,7 @@ in
         "getty.target"
         "sshd.service"
         "sshd-keygen.service"
+        "user-runtime-dir@0.service"
       ];
       path = [
         pkgs.coreutils
