@@ -26,6 +26,8 @@ let
   ];
 
   reportDir = "/run/isolated-vm";
+  guestEnvFile = "/run/isolated-vm/env";
+  terminfoDirs = "/run/host-terminfo:/run/current-system/sw/share/terminfo";
   rootRuntimeDir = "/run/user/0";
   reportVariables = lib.mapAttrs (_: name: "${reportDir}/${name}.json") {
     ISOLATED_VM_MEMORY_REPORT = "memory-report";
@@ -88,6 +90,10 @@ let
 
   signingKeyHome = "/run/isolated-vm-gnupg";
 
+  guestEnvJson =
+    (pkgs.formats.json { }).generate "isolated-vm-guest-env.json"
+      config.environment.variables;
+
   setupScript = pkgs.writeShellScript "isolated-vm-setup" ''
     set -eu
 
@@ -135,6 +141,12 @@ let
     fi
 
     ${lib.optionalString cfg.git.enable ''
+      if [ -n "''${GIT_AUTHOR_NAME:-}" ]; then
+        ${pkgs.git}/bin/git config --global -- user.name "$GIT_AUTHOR_NAME"
+      fi
+      if [ -n "''${GIT_AUTHOR_EMAIL:-}" ]; then
+        ${pkgs.git}/bin/git config --global -- user.email "$GIT_AUTHOR_EMAIL"
+      fi
       if [ -s ${runtimeDir}/gpg-key.asc ] && [ -n "''${ISOLATED_VM_GPG_SIGNINGKEY:-}" ]; then
         export GNUPGHOME=${signingKeyHome}
         mkdir -p "$GNUPGHOME"
@@ -173,6 +185,15 @@ let
         _n=$((_n + 1))
       done < ${runtimeDir}/port-maps
     fi
+
+    ${pkgs.coreutils}/bin/env -i ${pkgs.python3}/bin/python3 -I ${./write-guest-env.py} \
+      --bash ${pkgs.bash}/bin/bash \
+      --env-bin ${pkgs.coreutils}/bin/env \
+      --guest-env-json ${guestEnvJson} \
+      --host-env ${runtimeDir}/env \
+      --gnupg-home ${signingKeyHome} \
+      --terminfo-dirs ${lib.escapeShellArg terminfoDirs} \
+      --output ${guestEnvFile}
   '';
 
   reservedPathFunction = ''
@@ -541,6 +562,13 @@ in
       default = "/run/isolated-vm-host";
       readOnly = true;
       description = "Read-only bootstrap share: env, facts and session arguments written by the launcher.";
+    };
+
+    envFile = lib.mkOption {
+      type = lib.types.str;
+      default = guestEnvFile;
+      readOnly = true;
+      description = "Path to the systemd EnvironmentFile written by isolated-vm-setup combining guest environment.variables, the host bootstrap env, GNUPGHOME, and TERMINFO_DIRS. Services consuming it must order after isolated-vm-setup.service.";
     };
 
     reportLibrary = lib.mkOption {
@@ -985,7 +1013,7 @@ in
       if [ -d ${signingKeyHome} ]; then
         export GNUPGHOME=${signingKeyHome}
       fi
-      export TERMINFO_DIRS="/run/host-terminfo:/run/current-system/sw/share/terminfo"
+      export TERMINFO_DIRS="${terminfoDirs}"
       case "$(tty 2>/dev/null)" in
         /dev/ttyS0|/dev/hvc0)
           if [ -n "''${ISOLATED_VM_TTY_ROWS:-}" ] && [ -n "''${ISOLATED_VM_TTY_COLS:-}" ]; then

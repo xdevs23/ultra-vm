@@ -4,8 +4,10 @@ import json
 import os
 import pty
 import re
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -570,6 +572,7 @@ in {{
     setupRequires = rw.systemd.services.isolated-vm-setup.unitConfig.RequiresMountsFor;
     setupBefore = rw.systemd.services.isolated-vm-setup.before;
     setupDrv = if setupDrvs == [] then "" else builtins.head setupDrvs;
+    envFile = rw.isolatedVm.envFile;
     displayWants = rw.systemd.services.isolated-vm-display-guest.wants;
     displayAfter = rw.systemd.services.isolated-vm-display-guest.after;
     tmpfilesHasRootRuntimeDir = builtins.any (r: lib.hasInfix "/run/user/0" r) rw.systemd.tmpfiles.rules;
@@ -656,6 +659,7 @@ in {{
         self.assertTrue(rw["hasNixDb"])
         self.assertEqual(rw["setupRequires"], ["/run/isolated-vm-host", "/nix/.rw-store"])
         self.assertTrue(rw["setupDrv"].endswith("-isolated-vm-setup.drv"))
+        self.assertEqual(rw["envFile"], "/run/isolated-vm/env")
         self.assertIn("user-runtime-dir@0.service", rw["setupBefore"])
         self.assertNotIn("sshd-vsock.socket", rw["setupBefore"])
         self.assertIn("user-runtime-dir@0.service", rw["displayWants"])
@@ -679,7 +683,9 @@ in {{
         self.assertFalse(data["badOverlayMismatchOk"])
 
         self._verify_evaluated_session_script_detached_crash_behavior(ro["sessionDrv"])
+        self._verify_evaluated_setup_script_git_identity(rw["setupDrv"])
         self._verify_evaluated_setup_script_gpg_boot_ordering(rw["setupDrv"])
+        self._verify_evaluated_setup_script_guest_env(rw["setupDrv"])
 
     def _read_drv_script_text(self, drv_path: str) -> str:
         show = subprocess.run(
@@ -692,6 +698,132 @@ in {{
         drv_json = json.loads(show.stdout)
         drv_entry = next(iter(drv_json["derivations"].values()))
         return drv_entry["structuredAttrs"]["text"]
+
+    def _verify_evaluated_setup_script_git_identity(self, setup_drv: str):
+        script_text = self._read_drv_script_text(setup_drv)
+        start_marker = 'if [ -n "${GIT_AUTHOR_NAME:-}" ]; then'
+        end_marker = "\nif [ -s /run/isolated-vm-host/gpg-key.asc ]"
+        self.assertIn(start_marker, script_text)
+        self.assertIn(end_marker, script_text)
+        identity_block = start_marker + script_text.split(start_marker, 1)[1].split(end_marker, 1)[0]
+
+        for author_name, author_email, expected_calls in (
+            (
+                "Ada Lovelace",
+                "ada@example.test",
+                [
+                    ["config", "--global", "--", "user.name", "Ada Lovelace"],
+                    ["config", "--global", "--", "user.email", "ada@example.test"],
+                ],
+            ),
+            ("", "", []),
+        ):
+            with self.subTest(author_name=author_name, author_email=author_email):
+                case_dir = self.base / f"git-id-{bool(author_name)}"
+                case_dir.mkdir()
+                call_log = case_dir / "calls.jsonl"
+                call_log.write_text("")
+                fake_git = case_dir / "fake-git"
+                fake_git.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    f'with open({str(call_log)!r}, "a", encoding="utf-8") as fh:\n'
+                    "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                )
+                fake_git.chmod(0o755)
+
+                rewritten = "set -eu\n" + re.sub(
+                    r"/nix/store/[^\s\"']+/bin/git(?=\s|$)", str(fake_git), identity_block
+                )
+                self.assertNotIn("/nix/store/", rewritten)
+                run_script = case_dir / "git-id.sh"
+                run_script.write_text(rewritten)
+                run_script.chmod(0o755)
+
+                env = {"PATH": os.environ["PATH"]}
+                if author_name:
+                    env["GIT_AUTHOR_NAME"] = author_name
+                if author_email:
+                    env["GIT_AUTHOR_EMAIL"] = author_email
+                res = subprocess.run(
+                    ["bash", str(run_script)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=15,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                recorded = [json.loads(line) for line in call_log.read_text().splitlines() if line]
+                self.assertEqual(recorded, expected_calls)
+
+    def _verify_evaluated_setup_script_guest_env(self, setup_drv: str):
+        setup_show = subprocess.run(
+            ["nix", "derivation", "show", setup_drv],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(setup_show.returncode, 0, setup_show.stderr)
+        setup_entry = next(iter(json.loads(setup_show.stdout)["derivations"].values()))
+        input_drvs = list(setup_entry["inputs"]["drvs"].keys())
+        json_drvs = [d for d in input_drvs if d.endswith("-isolated-vm-guest-env.json.drv")]
+        self.assertEqual(len(json_drvs), 1, input_drvs)
+        guest_env_drv = json_drvs[0] if json_drvs[0].startswith("/") else f"/nix/store/{json_drvs[0]}"
+
+        show = subprocess.run(
+            ["nix", "derivation", "show", guest_env_drv],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(show.returncode, 0, show.stderr)
+        drv_entry = next(iter(json.loads(show.stdout)["derivations"].values()))
+        payload = drv_entry["structuredAttrs"]["value"]
+
+        case_dir = self.base / "guest-env-exec"
+        case_dir.mkdir()
+        guest_json = case_dir / "guest.json"
+        guest_json.write_text(json.dumps(payload), encoding="utf-8")
+        host_env = case_dir / "host-env"
+        host_env.write_text("ISOLATED_VM_NAMESPACE='ns-demo'\nPYTHONPATH='/evil/path'\n", encoding="utf-8")
+        gnupg_home = case_dir / "gnupg"
+        gnupg_home.mkdir()
+        out_env = case_dir / "env"
+
+        script_text = setup_entry["structuredAttrs"]["text"]
+        after_port_maps = "done < /run/isolated-vm-host/port-maps\nfi\n"
+        self.assertIn(after_port_maps, script_text)
+        write_block = script_text.split(after_port_maps, 1)[1].strip()
+        self.assertIn(" -I ", write_block)
+        rewritten = "set -eu\n" + write_block + "\n"
+        rewritten = re.sub(r"/nix/store/[^\s\"']+/bin/env(?=\s|$)", shutil.which("env") or "/usr/bin/env", rewritten)
+        rewritten = re.sub(r"/nix/store/[^\s\"']+/bin/python3(?=\s|$)", sys.executable, rewritten)
+        rewritten = re.sub(r"/nix/store/[^\s\"']+-write-guest-env\.py(?=\s|$)", str(ROOT / "guest" / "write-guest-env.py"), rewritten)
+        rewritten = re.sub(r"/nix/store/[^\s\"']+/bin/bash(?=\s|$)", shutil.which("bash") or "/bin/bash", rewritten)
+        rewritten = re.sub(r"/nix/store/[^\s\"']+-isolated-vm-guest-env\.json(?=\s|$)", str(guest_json), rewritten)
+        rewritten = rewritten.replace("/run/isolated-vm-host/env", str(host_env))
+        rewritten = rewritten.replace("/run/isolated-vm-gnupg", str(gnupg_home))
+        rewritten = rewritten.replace("/run/isolated-vm/env", str(out_env))
+        self.assertNotIn("/nix/store/", rewritten)
+
+        run_script = case_dir / "write-env.sh"
+        run_script.write_text(rewritten)
+        run_script.chmod(0o755)
+        res = subprocess.run(
+            ["bash", str(run_script)],
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ["PATH"], "PYTHONPATH": "/nonexistent/poison"},
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rendered = out_env.read_text(encoding="utf-8")
+        self.assertIn('ISOLATED_VM_NAMESPACE="ns-demo"\n', rendered)
+        self.assertIn(f'GNUPGHOME="{gnupg_home}"\n', rendered)
+        self.assertIn('NIX_LD="', rendered)
+        self.assertIn('SSL_CERT_FILE="', rendered)
+        self.assertIn('ISOLATED_VM_MEMORY_REPORT="', rendered)
+        self.assertIn('TERMINFO_DIRS="/run/host-terminfo:/run/current-system/sw/share/terminfo"\n', rendered)
 
     def _verify_evaluated_setup_script_gpg_boot_ordering(self, setup_drv: str):
         script_text = self._read_drv_script_text(setup_drv)
